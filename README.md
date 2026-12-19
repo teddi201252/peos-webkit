@@ -6,9 +6,12 @@ browser, moves to for PeOS 1.0. Pegasus keeps its name, its interface and
 its design; WebKit draws the pages and runs their JavaScript, in processes
 of its own.
 
-The port goes step by step. Today **JavaScriptCore** runs inside PeOS, with
-its interpreter and every JIT (Baseline, DFG, FTL, WebAssembly). The rest of
-WebKit (the pages, the network, the media, the GPU) comes next.
+The port goes step by step. Today **WebKit draws pages in a Starlight
+window**: the app, its WebProcess and its NetworkProcess run inside PeOS,
+pages come over HTTPS, the mouse, the keyboard and the clipboard work, and
+**JavaScriptCore** runs with its interpreter and every JIT (Baseline, DFG,
+FTL, WebAssembly). The browser's own interface, the media and the GPU come
+next.
 
 It is also meant as an example: how a big C++ program written for Linux
 meets a system that is not POSIX. PeOS has no signals, no `fork`, and never
@@ -44,6 +47,19 @@ small, and listed below.
   `peos_thread_regs`, which work only on threads of one's own process.
   Without signals JavaScriptCore uses its polling traps, and WebAssembly
   checks its bounds in code.
+- **PeOS's display for the WPE Platform API** (`wpe/peos`): the page is
+  the body of the app's Starlight window. The window speaks Starlight's
+  protocol (SLUI) on the app's standard input and output, and its pixels
+  are shared memory. The WebProcess draws on the CPU with Skia into a
+  shared bitmap; the display copies only what changed into the window.
+  Mouse, wheel, keys (the characters from the user's layout), the cursor,
+  and Starlight's clipboard (PeOS's Caps+A, Caps+S keys) become WebKit's
+  events.
+- **No EGL yet**: until PeOS has EGL, the WebProcess makes no EGL display
+  and pages are drawn without compositing.
+- **All static**: WebKit's parts are static libraries; GLib's TLS module
+  (glib-networking with OpenSSL) is linked in and loaded by the
+  NetworkProcess itself.
 - **The JIT never has a page writable and executable at once.** Its code
   memory is shared memory seen twice: read and execute (where code runs,
   with the `jit` capability) and read and write (where JavaScriptCore writes
@@ -57,6 +73,12 @@ PeOS's compatibility library, libpeos-compat, not in this patch.
 ## Where it stands
 
 Inside PeOS, in QEMU with KVM (December 2026):
+
+- **WebKit in a window**: a test app opened from Starlight's launcher loads
+  a local page in about 200 ms and the same page over HTTPS in about
+  470 ms; their colours are checked pixel by pixel in the window, their
+  title and DOM through JavaScript; then QEMU clicks, types, copies and
+  pastes through Starlight's clipboard, and scrolls with the wheel.
 
 - **test262**, the official ECMAScript tests: 39,663 of 40,116 pass
   (98.87%). Almost all the others are proposals newer than JavaScriptCore

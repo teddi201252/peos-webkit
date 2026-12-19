@@ -12,11 +12,16 @@
 #   userland/ports/webkit/build.sh jsc     JavaScriptCore alone (PORT=JSCOnly): build/webkit/jsc
 #                                          (JSC_JIT=0: the LLInt interpreter only)
 #   userland/ports/webkit/build.sh jstests JavaScriptCore's tests (JSTests), from WebKit's tag
+#   userland/ports/webkit/build.sh webkit  WebKit whole (PORT=WPE), static: build-wpe
+#                                          (WEBKIT_TARGETS: only those ninja targets)
 #
 # The same file is at the top of the public repository peos-webkit: there
 # PEOS_DIR names a PeOS checkout (by default ../peos, beside it), whose
 # toolchain and Atlas packages the build uses.
 set -euo pipefail
+# Under WSL the PATH has Windows's folders too (/mnt/c/...): CMake looks
+# for every program there, one slow read after another.
+PATH="$(printf '%s' "$PATH" | tr ':' '\n' | grep -v '^/mnt/' | paste -sd: -)"
 PORT="$(cd "$(dirname "$0")" && pwd)"   # this file and patches/
 if [ -n "${PEOS_DIR:-}" ]; then
     ROOT="$(cd "$PEOS_DIR" && pwd)"
@@ -88,6 +93,31 @@ put() {
 
 toolchain() {
     mkdir -p "$WK"
+    # The toolchain, the sysroot and Atlas's packages copied into a Linux
+    # folder (rsync: what changed): under WSL every file read from /mnt/e
+    # is slow, and a compile of WebKit reads hundreds; pkg-config over
+    # staged_pkgconfig.sh even remade build/packages/staged-root at each
+    # call. Configuring WebKit went from hours to minutes.
+    local m="$WK/mirror"
+    mkdir -p "$m"
+    rsync -a --delete "$ROOT/build/toolchain/peos/" "$m/toolchain/"
+    rsync -a --delete "$ROOT/build/peos-sysroot/" "$m/sysroot/"
+    sh "$ROOT/tools/atlas/staged_pkgconfig.sh" --version >/dev/null   # joins build/packages/staged-root
+    rsync -aL --delete --exclude '/packages/*/*/bin' --exclude '/packages/*/*/libexec' \
+        "$ROOT/build/packages/staged-root/" "$m/packages/"
+    # Headers WebKit includes from targets that do not link their library
+    # (on Linux they are all in /usr/include): Khronos's EGL headers, which
+    # come with the mesa package (PeOS has no EGL yet) and libepoxy's
+    # include; Fontconfig's, which Skia's public headers include in
+    # WebCore. Beside libepoxy's own in the copy, a folder every WebKit
+    # target sees: no new flag (a new one rebuilds all of WebCore).
+    local mi ei fc
+    mi="$(ls -d "$m"/packages/packages/mesa/*/include | head -1)"
+    fc="$(ls -d "$m"/packages/packages/fontconfig/*/include | head -1)"
+    ei="$(ls -d "$m"/packages/packages/libepoxy/*/include | head -1)"
+    cp -Rp "$mi/EGL" "$mi/KHR" "$fc/fontconfig" "$ei/"   # -p: their times, or ninja rebuilds what includes them
+    TC="$m/toolchain/bin"
+    SYSROOT="$m/sysroot"
     local t
     for t in gcc g++; do
         put "$WK/peos-$t" <<EOF
@@ -97,19 +127,28 @@ exec "$TC/x86_64-peos-$t" --sysroot="$SYSROOT" "\$@"
 EOF
         chmod +x "$WK/peos-$t"
     done
+    local libdir="" st d
+    for st in "$m"/packages/packages/*/*; do
+        for d in lib/pkgconfig share/pkgconfig; do
+            [ -d "$st/$d" ] && libdir="$libdir${libdir:+:}$st/$d"
+        done
+    done
     put "$WK/pkg-config" <<EOF
 #!/bin/sh
-exec sh "$ROOT/tools/atlas/staged_pkgconfig.sh" "\$@"
+PKG_CONFIG_SYSROOT_DIR="$m/packages" PKG_CONFIG_LIBDIR="$libdir" PKG_CONFIG_PATH= exec pkg-config --static "\$@"
 EOF
     chmod +x "$WK/pkg-config"
-    sh "$ROOT/tools/atlas/staged_pkgconfig.sh" --version >/dev/null   # joins build/packages/staged-root
-    local roots="" st
-    for st in "$ROOT"/build/packages/staged-root/packages/*/*; do roots="$roots \"$(readlink -f "$st")\""; done
+    local roots=""
+    for st in "$m"/packages/packages/*/*; do roots="$roots \"$st\""; done
     put "$WK/toolchain.cmake" <<EOF
 include("$ROOT/userland/ports/d2decomped/toolchain-peos.cmake")
 set(CMAKE_C_COMPILER "$WK/peos-gcc")
 set(CMAKE_CXX_COMPILER "$WK/peos-g++")
-list(APPEND CMAKE_FIND_ROOT_PATH $roots)
+set(CMAKE_AR "$TC/x86_64-peos-ar" CACHE FILEPATH "" FORCE)
+set(CMAKE_RANLIB "$TC/x86_64-peos-ranlib" CACHE FILEPATH "" FORCE)
+set(CMAKE_STRIP "$TC/x86_64-peos-strip" CACHE FILEPATH "" FORCE)
+set(CMAKE_SYSROOT "$SYSROOT")
+set(CMAKE_FIND_ROOT_PATH "$SYSROOT" $roots)
 set(PKG_CONFIG_EXECUTABLE "$WK/pkg-config" CACHE FILEPATH "")
 set(ENV{PKG_CONFIG} "$WK/pkg-config")
 EOF
@@ -119,8 +158,31 @@ EOF
 # libicuuc, which needs it (with static libraries the order counts).
 icu_data() {
     local d
-    d="$(readlink -f "$ROOT"/build/packages/staged-root/packages/icu/*/lib/libicudata.a)"
+    d="$(ls "$WK"/mirror/packages/packages/icu/*/lib/libicudata.a)"
     echo "$d"
+}
+
+# The same at the end of WebKit's links: the static libraries WebKit's own
+# need, whole and in order (pkg-config --static: GLib with GModule, PCRE2,
+# libffi and its gettext; libsoup with nghttp2 and libpsl; libwebp with
+# sharpyuv; Fontconfig and FreeType; glib-networking's TLS module with
+# OpenSSL, which the NetworkProcess loads itself on PeOS). WebKit's pkg-config targets give only
+# the libraries' own names, enough for shared libraries.
+link_tail() {
+    local tls
+    tls="$(ls "$WK"/mirror/packages/packages/glib-networking/*/lib/gio/modules/libgioopenssl.a)"
+    echo "$(icu_data) $tls $("$WK/pkg-config" --libs libsoup-3.0 libwebp libwebpdemux fontconfig freetype2 openssl gio-unix-2.0 gmodule-2.0)"
+}
+
+# Tools WebKit runs on the host while it builds, built for the host:
+# unifdef (WebKit's own copy would be built with PeOS's compiler).
+host_tools() {
+    mkdir -p "$WK/hosttools"
+    local u="$SRC/Source/ThirdParty/unifdef"
+    if [ ! -x "$WK/hosttools/unifdef" ] || [ "$u/unifdef.c" -nt "$WK/hosttools/unifdef" ]; then
+        cc -O2 -I"$u" -o "$WK/hosttools/unifdef" "$u/unifdef.c"
+    fi
+    PATH="$WK/hosttools:$PATH"
 }
 
 jsc() {
@@ -147,6 +209,64 @@ jsc() {
     echo "webkit: build/webkit/jsc ($(du -h "$OUT/jsc" | cut -f1), JIT $jit)"
 }
 
+# WebKit whole (PORT=WPE, phase 4): WebCore, WebKit and the WPE Platform
+# API, static; drawn with Skia. Off until their phase: the media
+# (GStreamer, phase 6), WebGL and the GPU process (phase 7). Off for PeOS:
+# the DRM and Wayland platforms, libwpe's old API, WebDriver, the
+# documentation and GObject introspection, the sandbox (bubblewrap).
+webkit() {
+    [ -d "$SRC" ] || patch_tree
+    toolchain
+    host_tools
+    local b="$WK/build-wpe"
+    local args=(-G Ninja -DCMAKE_TOOLCHAIN_FILE="$WK/toolchain.cmake" -DCMAKE_BUILD_TYPE=Release
+        -DPORT=WPE -DUSE_THIN_ARCHIVES=OFF -DDEVELOPER_MODE=OFF
+        -DENABLE_DOCUMENTATION=OFF -DENABLE_INTROSPECTION=OFF -DENABLE_JOURNALD_LOG=OFF
+        -DENABLE_WPE_PLATFORM=ON -DENABLE_WPE_PLATFORM_DRM=OFF -DENABLE_WPE_PLATFORM_WAYLAND=OFF
+        -DENABLE_WPE_PLATFORM_HEADLESS=ON -DENABLE_WPE_PLATFORM_PEOS=ON -DENABLE_WPE_LEGACY_API=OFF -DENABLE_WPE_QT_API=OFF
+        -DENABLE_VIDEO=OFF -DENABLE_WEB_AUDIO=OFF -DENABLE_MEDIA_STREAM=OFF -DENABLE_MEDIA_RECORDER=OFF
+        -DENABLE_WEB_CODECS=OFF -DENABLE_ENCRYPTED_MEDIA=OFF -DENABLE_WEBGL=OFF -DENABLE_GPU_PROCESS=OFF
+        -DENABLE_WEBDRIVER=OFF -DENABLE_SPELLCHECK=OFF -DENABLE_SPEECH_SYNTHESIS=OFF -DENABLE_GAMEPAD=OFF
+        -DENABLE_BUBBLEWRAP_SANDBOX=OFF -DENABLE_MINIBROWSER=OFF -DENABLE_API_TESTS=OFF -DENABLE_LAYOUT_TESTS=OFF
+        -DUSE_ATK=OFF -DUSE_FLITE=OFF -DUSE_GBM=OFF -DUSE_LIBDRM=OFF -DUSE_LIBBACKTRACE=OFF -DUSE_LIBHYPHEN=OFF
+        -DUSE_SYSPROF_CAPTURE=OFF -DUSE_SYSTEM_UNIFDEF=ON -DUSE_AVIF=OFF -DUSE_JPEGXL=OFF -DUSE_LCMS=OFF
+        -DUSE_WOFF2=OFF -DUSE_GSTREAMER=OFF -DLIBEXEC_INSTALL_DIR=/system/webkit
+        -DCMAKE_CXX_STANDARD_LIBRARIES="$(link_tail)")
+    if [ ! -f "$b/build.ninja" ] || [ "$(cat "$b/.peos-args" 2>/dev/null)" != "${args[*]}" ]; then
+        cmake -S "$SRC" -B "$b" "${args[@]}"
+        echo "${args[*]}" > "$b/.peos-args"
+    fi
+    # -k 0: on past the errors, all of them seen in one turn
+    cmake --build "$b" -j "$JOBS" ${WEBKIT_TARGETS:+--target $WEBKIT_TARGETS} -- -k "${NINJA_KEEP_GOING:-0}"
+}
+
+# make test-wpe's app (tests/webkit/wpecheck): WebKit's UIProcess in a
+# Starlight window. Linked as WPEWebProcess is (ninja's own command, its
+# main object swapped): the same libraries in the same order. Into
+# build/webkit with the two processes, without their symbols.
+wpecheck() {
+    toolchain
+    local b="$WK/build-wpe"
+    mkdir -p "$OUT"
+    # WebKit's headers as an app sees them (wpe-webkit-2.0/{wpe,jsc,wpe-platform})
+    local inc="$WK/wpe-install/usr/local/include/wpe-webkit-2.0"
+    rm -rf "$WK/wpe-install"
+    DESTDIR="$WK/wpe-install" cmake --install "$b" --component Development > "$WK/logs/wpe-install.txt"
+    "$WK/peos-gcc" -O2 -std=gnu11 -c "$ROOT/tests/webkit/wpecheck/wpecheck.c" -o "$b/wpecheck.o" \
+        -I"$inc" -I"$inc/wpe-platform" $("$WK/pkg-config" --cflags gio-2.0 libsoup-3.0 xkbcommon)
+    local cmd main="Source/WebKit/CMakeFiles/WebProcess.dir/WebProcess/EntryPoint/unix/WebProcessMain.cpp.o"
+    cmd="$(cd "$b" && ninja -t commands bin/WPEWebProcess | tail -1)"
+    case "$cmd" in *"$main"*) ;; *) echo "webkit: WPEWebProcess's link has no $main"; exit 1 ;; esac
+    cmd="${cmd//$main/$b/wpecheck.o}"
+    cmd="${cmd//-o bin\/WPEWebProcess/-o bin/wpecheck}"
+    (cd "$b" && eval "$cmd")
+    local p
+    for p in wpecheck WPEWebProcess WPENetworkProcess; do
+        "$TC/x86_64-peos-strip" -o "$OUT/$p" "$b/bin/$p"
+    done
+    echo "webkit: build/webkit/{wpecheck,WPEWebProcess,WPENetworkProcess} ($(du -ch "$OUT"/wpecheck "$OUT"/WPE*Process | tail -1 | cut -f1))"
+}
+
 # JavaScriptCore's own tests (JSTests: not in the WPE tarball), from
 # WebKit's repository at the release's tag: only the folders the tests use.
 jstests() {
@@ -164,5 +284,7 @@ case "${1:-jsc}" in
     save) save ;;
     jsc) jsc ;;
     jstests) jstests ;;
-    *) echo "usage: $0 fetch|patch|save|jsc|jstests"; exit 1 ;;
+    webkit) webkit ;;
+    wpecheck) wpecheck ;;
+    *) echo "usage: $0 fetch|patch|save|jsc|jstests|webkit|wpecheck"; exit 1 ;;
 esac

@@ -152,6 +152,46 @@ index 683bc60a..8b9eb9af 100644
  static void NODELETE disableAllSignalHandlerBasedOptions()
  {
      Options::usePollingTraps() = true;
+diff --git a/Source/ThirdParty/skia/include/private/SkFeatures.h b/Source/ThirdParty/skia/include/private/SkFeatures.h
+index 9ea8063a..3c2d7037 100644
+--- a/Source/ThirdParty/skia/include/private/SkFeatures.h
++++ b/Source/ThirdParty/skia/include/private/SkFeatures.h
+@@ -26,7 +26,7 @@
+     #elif defined(linux) || defined(__linux) || defined(__FreeBSD__) || \
+           defined(__OpenBSD__) || defined(__sun) || defined(__NetBSD__) || \
+           defined(__DragonFly__) || defined(__Fuchsia__) || \
+-          defined(__GLIBC__) || defined(__GNU__) || defined(__unix__)
++          defined(__GLIBC__) || defined(__GNU__) || defined(__unix__) || defined(__peos__)
+         #define SK_BUILD_FOR_UNIX
+     #elif TARGET_OS_IPHONE || TARGET_IPHONE_SIMULATOR
+         #define SK_BUILD_FOR_IOS
+diff --git a/Source/ThirdParty/skia/src/ports/SkMemory_malloc.cpp b/Source/ThirdParty/skia/src/ports/SkMemory_malloc.cpp
+index 6b2f079b..181333af 100644
+--- a/Source/ThirdParty/skia/src/ports/SkMemory_malloc.cpp
++++ b/Source/ThirdParty/skia/src/ports/SkMemory_malloc.cpp
+@@ -126,7 +126,7 @@ size_t sk_malloc_size(void* addr, size_t size) {
+     #elif defined(SK_BUILD_FOR_ANDROID) && __ANDROID_API__ >= 17
+         completeSize = malloc_usable_size(addr);
+         SkASSERT(completeSize >= size);
+-    #elif defined(SK_BUILD_FOR_UNIX)
++    #elif defined(SK_BUILD_FOR_UNIX) && !defined(__peos__)   // PeOS: no malloc_usable_size
+         completeSize = malloc_usable_size(addr);
+         SkASSERT(completeSize >= size);
+     #elif defined(SK_BUILD_FOR_WIN)
+diff --git a/Source/ThirdParty/xdgmime/CMakeLists.txt b/Source/ThirdParty/xdgmime/CMakeLists.txt
+index 43374cae..374de8fb 100644
+--- a/Source/ThirdParty/xdgmime/CMakeLists.txt
++++ b/Source/ThirdParty/xdgmime/CMakeLists.txt
+@@ -18,6 +18,9 @@ set(XDGMIME_SOURCES
+ 
+ include_directories("${XDGMIME_INCLUDE_DIRECTORIES}")
+ add_definitions(-DXDG_PREFIX=_wk_xdg)
++# Two globals XDG_PREFIX does not rename, the same in GIO's own copy of
++# xdgmime: linked statically (PeOS) the two clash.
++add_definitions(-D_caches=_wk_xdg_caches -D_xdg_binary_or_text_fallback=_wk_xdg_binary_or_text_fallback)
+ add_library(xdgmime STATIC ${XDGMIME_SOURCES})
+ 
+ if (CMAKE_CXX_BYTE_ORDER STREQUAL "LITTLE_ENDIAN")
 diff --git a/Source/WTF/wtf/AvailableMemory.cpp b/Source/WTF/wtf/AvailableMemory.cpp
 index 95ea4ab0..0dcc48b2 100644
 --- a/Source/WTF/wtf/AvailableMemory.cpp
@@ -221,6 +261,41 @@ index 2937c456..5ffc29fa 100644
      || OS(WINDOWS)
      // GNU as-compatible syntax.
  #define LOCAL_LABEL_STRING(name) ".L" #name
+diff --git a/Source/WTF/wtf/MemoryPressureHandler.cpp b/Source/WTF/wtf/MemoryPressureHandler.cpp
+index 71256410..aba2b367 100644
+--- a/Source/WTF/wtf/MemoryPressureHandler.cpp
++++ b/Source/WTF/wtf/MemoryPressureHandler.cpp
+@@ -67,7 +67,7 @@ static MemoryPressureHandler* memoryPressureHandlerIfExists()
+ }
+ 
+ MemoryPressureHandler::MemoryPressureHandler()
+-#if (OS(LINUX) || OS(FREEBSD) || OS(HAIKU) || OS(QNX)) && !OS(ANDROID)
++#if (OS(LINUX) || OS(FREEBSD) || OS(HAIKU) || OS(QNX) || OS(PEOS)) && !OS(ANDROID)
+     : m_holdOffTimer(RunLoop::mainSingleton(), "MemoryPressureHandler::HoldOffTimer"_s, this, &MemoryPressureHandler::holdOffTimerFired)
+ #elif OS(WINDOWS)
+     : m_windowsMeasurementTimer(RunLoop::mainSingleton(), "MemoryPressureHandler::WindowsMeasurementTimer"_s, this, &MemoryPressureHandler::windowsMeasurementTimerFired)
+diff --git a/Source/WTF/wtf/MemoryPressureHandler.h b/Source/WTF/wtf/MemoryPressureHandler.h
+index 624c40ec..a489b9ea 100644
+--- a/Source/WTF/wtf/MemoryPressureHandler.h
++++ b/Source/WTF/wtf/MemoryPressureHandler.h
+@@ -98,7 +98,7 @@ public:
+     WTF_EXPORT_PRIVATE void NODELETE setMemoryFootprintPollIntervalForTesting(Seconds);
+     WTF_EXPORT_PRIVATE void setShouldUsePeriodicMemoryMonitor(bool);
+ 
+-#if OS(LINUX) || OS(FREEBSD) || OS(HAIKU) || OS(QNX)
++#if OS(LINUX) || OS(FREEBSD) || OS(HAIKU) || OS(QNX) || OS(PEOS)
+     WTF_EXPORT_PRIVATE void triggerMemoryPressureEvent(bool isCritical);
+ #endif
+ 
+@@ -268,7 +268,7 @@ private:
+     HANDLE m_lowMemoryWaitHandle { nullptr };
+ #endif
+ 
+-#if (OS(LINUX) || OS(FREEBSD) || OS(HAIKU) || OS(QNX)) && !OS(ANDROID)
++#if (OS(LINUX) || OS(FREEBSD) || OS(HAIKU) || OS(QNX) || OS(PEOS)) && !OS(ANDROID)
+     RunLoop::Timer m_holdOffTimer;
+     bool m_holdOffDueToCritical { false };
+     void holdOffTimerFired();
 diff --git a/Source/WTF/wtf/OSAllocator.h b/Source/WTF/wtf/OSAllocator.h
 index 5c0d80ee..fcfcdbe0 100644
 --- a/Source/WTF/wtf/OSAllocator.h
@@ -297,6 +372,25 @@ index e3184e90..27aac52e 100644
      || defined(unix)        \
      || defined(__unix)      \
      || defined(__unix__)
+diff --git a/Source/WTF/wtf/ProcessMemoryStatus.h b/Source/WTF/wtf/ProcessMemoryStatus.h
+index 44f924d9..8750f388 100644
+--- a/Source/WTF/wtf/ProcessMemoryStatus.h
++++ b/Source/WTF/wtf/ProcessMemoryStatus.h
+@@ -25,7 +25,7 @@
+ 
+ #pragma once
+ 
+-#if OS(LINUX) || OS(HAIKU)
++#if OS(LINUX) || OS(HAIKU) || OS(PEOS)
+ 
+ #include <wtf/ForbidHeapAllocation.h>
+ 
+@@ -47,4 +47,4 @@ public:
+ 
+ using WTF::ProcessMemoryStatus;
+ 
+-#endif // OS(LINUX) || OS(HAIKU)
++#endif // OS(LINUX) || OS(HAIKU) || OS(PEOS)
 diff --git a/Source/WTF/wtf/RandomDevice.cpp b/Source/WTF/wtf/RandomDevice.cpp
 index 95921fd3..a242343b 100644
 --- a/Source/WTF/wtf/RandomDevice.cpp
@@ -389,6 +483,53 @@ index a376be92..f0c1200a 100644
  #endif
      PlatformRegisters* m_platformRegisters { nullptr };
      unsigned m_suspendCount { 0 };
+diff --git a/Source/WTF/wtf/linux/CurrentProcessMemoryStatus.cpp b/Source/WTF/wtf/linux/CurrentProcessMemoryStatus.cpp
+index 9dd80c24..269d4e1e 100644
+--- a/Source/WTF/wtf/linux/CurrentProcessMemoryStatus.cpp
++++ b/Source/WTF/wtf/linux/CurrentProcessMemoryStatus.cpp
+@@ -31,11 +31,22 @@
+ #include <unistd.h>
+ #include <wtf/PageBlock.h>
+ 
++#if OS(PEOS)
++#include <peos/peos.h>
++#endif
++
+ namespace WTF {
+ 
+ IGNORE_CLANG_WARNINGS_BEGIN("unsafe-buffer-usage-in-libc-call")
+ void currentProcessMemoryStatus(ProcessMemoryStatus& memoryStatus)
+ {
++#if OS(PEOS)
++    // the RAM the process's address space maps (no /proc on PeOS)
++    int64_t bytes = peos_proc_memory(peos_getpid());
++    if (bytes > 0)
++        memoryStatus.size = memoryStatus.resident = static_cast<size_t>(bytes);
++    return;
++#endif
+     FILE* file = fopen("/proc/self/statm", "r");
+     if (!file)
+         return;
+diff --git a/Source/WTF/wtf/linux/HighPriorityThreads.cpp b/Source/WTF/wtf/linux/HighPriorityThreads.cpp
+index fecd6728..0e589c17 100644
+--- a/Source/WTF/wtf/linux/HighPriorityThreads.cpp
++++ b/Source/WTF/wtf/linux/HighPriorityThreads.cpp
+@@ -24,6 +24,9 @@
+  */
+ 
+ #include "config.h"
++
++// Linux only: rtkit and Linux thread ids (every caller is in OS(LINUX))
++#if OS(LINUX)
+ #include <wtf/linux/HighPriorityThreads.h>
+ 
+ #include <unistd.h>
+@@ -203,3 +206,5 @@ void HighPriorityThreads::discardRealTimeKitProxyTimerFired()
+ #endif // USE(GLIB)
+ 
+ } // namespace WTF
++
++#endif // OS(LINUX)
 diff --git a/Source/WTF/wtf/posix/OSAllocatorPOSIX.cpp b/Source/WTF/wtf/posix/OSAllocatorPOSIX.cpp
 index ca44751e..18aa7c6a 100644
 --- a/Source/WTF/wtf/posix/OSAllocatorPOSIX.cpp
@@ -622,6 +763,1442 @@ index a64641f8..c599ac30 100644
  #endif
  }
  
+diff --git a/Source/WTF/wtf/unix/MemoryPressureHandlerUnix.cpp b/Source/WTF/wtf/unix/MemoryPressureHandlerUnix.cpp
+index 755ca0f4..1b086ade 100644
+--- a/Source/WTF/wtf/unix/MemoryPressureHandlerUnix.cpp
++++ b/Source/WTF/wtf/unix/MemoryPressureHandlerUnix.cpp
+@@ -35,7 +35,7 @@
+ #include <wtf/MemoryFootprint.h>
+ #include <wtf/text/WTFString.h>
+ 
+-#if OS(LINUX)
++#if OS(LINUX) || OS(PEOS)
+ #include <wtf/linux/CurrentProcessMemoryStatus.h>
+ #elif OS(HAIKU)
+ #include <wtf/haiku/CurrentProcessMemoryStatus.h>
+@@ -119,7 +119,7 @@ void MemoryPressureHandler::holdOff(Seconds seconds)
+ 
+ static size_t processMemoryUsage()
+ {
+-#if OS(LINUX) || OS(HAIKU)
++#if OS(LINUX) || OS(HAIKU) || OS(PEOS)
+     ProcessMemoryStatus memoryStatus;
+     currentProcessMemoryStatus(memoryStatus);
+     return (memoryStatus.resident - memoryStatus.shared);
+diff --git a/Source/WebCore/PAL/pal/PlatformWPE.cmake b/Source/WebCore/PAL/pal/PlatformWPE.cmake
+index 3d2bf0ab..818c4e31 100644
+--- a/Source/WebCore/PAL/pal/PlatformWPE.cmake
++++ b/Source/WebCore/PAL/pal/PlatformWPE.cmake
+@@ -21,4 +21,4 @@ list(APPEND PAL_SOURCES
+     text/KillRing.cpp
+ )
+ 
+-list(APPEND PAL_LIBRARIES GLib::GLib)
++list(APPEND PAL_LIBRARIES GLib::GLib LibGcrypt::LibGcrypt Tasn1::Tasn1)
+diff --git a/Source/WebKit/NetworkProcess/soup/NetworkProcessSoup.cpp b/Source/WebKit/NetworkProcess/soup/NetworkProcessSoup.cpp
+index 00a23cd5..8d356288 100644
+--- a/Source/WebKit/NetworkProcess/soup/NetworkProcessSoup.cpp
++++ b/Source/WebKit/NetworkProcess/soup/NetworkProcessSoup.cpp
+@@ -123,8 +123,17 @@ void NetworkProcess::userPreferredLanguagesChanged(const Vector<String>& languag
+     });
+ }
+ 
++#if OS(PEOS)
++// glib-networking's TLS (OpenSSL), linked in: GIO loads its modules from a
++// folder, and PeOS's programs are static.
++extern "C" void g_io_openssl_load(GIOModule*);
++#endif
++
+ void NetworkProcess::platformInitializeNetworkProcess(const NetworkProcessCreationParameters& parameters)
+ {
++#if OS(PEOS)
++    g_io_openssl_load(nullptr);
++#endif
+     GRefPtr<GResolver> cachedResolver = adoptGRef(webkitCachedResolverNew(adoptGRef(g_resolver_get_default())));
+     g_resolver_set_default(cachedResolver.get());
+ 
+diff --git a/Source/WebKit/PlatformWPE.cmake b/Source/WebKit/PlatformWPE.cmake
+index 7ca61370..e2a8762a 100644
+--- a/Source/WebKit/PlatformWPE.cmake
++++ b/Source/WebKit/PlatformWPE.cmake
+@@ -553,6 +553,13 @@ if (ENABLE_WPE_PLATFORM)
+         endif ()
+     endif ()
+ 
++    if (ENABLE_WPE_PLATFORM_PEOS)
++        list(APPEND WebKit_PRIVATE_LIBRARIES WPEPlatformPeOS)
++        if (_old_cmake_swift_needs_explicit_objects)
++            list(APPEND WebKit_PRIVATE_LIBRARIES "$<TARGET_OBJECTS:WPEPlatformPeOS>")
++        endif ()
++    endif ()
++
+     if (ENABLE_WPE_PLATFORM_WAYLAND)
+         list(APPEND WebKit_PRIVATE_LIBRARIES WPEPlatformWayland)
+         if (_old_cmake_swift_needs_explicit_objects)
+diff --git a/Source/WebKit/UIProcess/API/glib/WebKitSettings.cpp b/Source/WebKit/UIProcess/API/glib/WebKitSettings.cpp
+index 298508fc..f6949763 100644
+--- a/Source/WebKit/UIProcess/API/glib/WebKitSettings.cpp
++++ b/Source/WebKit/UIProcess/API/glib/WebKitSettings.cpp
+@@ -209,6 +209,14 @@ static void webKitSettingsConstructed(GObject* object)
+     WebKitSettings* settings = WEBKIT_SETTINGS(object);
+     [[maybe_unused]] RefPtr prefs = settings->priv->preferences.get();
+ 
++#if OS(PEOS)
++    // PeOS has no EGL yet (docs/webkit-port-plan.md, phase 7): pages are
++    // drawn on the CPU (Skia), not composited, into shared memory.
++    prefs->setHardwareAccelerationEnabled(false);
++    prefs->setAcceleratedCompositingEnabled(false);
++    prefs->setForceCompositingMode(false);
++#endif
++
+     // FIXME: Expose API for MediaSession when the feature is officially non-experimental.
+ }
+ 
+diff --git a/Source/WebKit/UIProcess/Launcher/glib/ProcessLauncherGLib.cpp b/Source/WebKit/UIProcess/Launcher/glib/ProcessLauncherGLib.cpp
+index b20208ab..dd22cff6 100644
+--- a/Source/WebKit/UIProcess/Launcher/glib/ProcessLauncherGLib.cpp
++++ b/Source/WebKit/UIProcess/Launcher/glib/ProcessLauncherGLib.cpp
+@@ -231,7 +231,13 @@ void ProcessLauncher::launchProcess()
+     // must not use a child setup fuction.
+     //
+     // Please keep this comment in sync with the duplicate comment in XDGDBusProxy::launch.
++#if OS(PEOS)
++    // On PeOS the app's standard output is its window's channel to
++    // Starlight: the processes' own lines must not land in it.
++    GRefPtr<GSubprocessLauncher> launcher = adoptGRef(g_subprocess_launcher_new(static_cast<GSubprocessFlags>(G_SUBPROCESS_FLAGS_INHERIT_FDS | G_SUBPROCESS_FLAGS_STDOUT_SILENCE)));
++#else
+     GRefPtr<GSubprocessLauncher> launcher = adoptGRef(g_subprocess_launcher_new(G_SUBPROCESS_FLAGS_INHERIT_FDS));
++#endif
+     int webkitClientSocketValue = webkitSocketPair.client.release();
+     g_subprocess_launcher_take_fd(launcher.get(), webkitClientSocketValue, webkitClientSocketValue);
+ 
+diff --git a/Source/WebKit/UIProcess/wpe/AcceleratedBackingStore.cpp b/Source/WebKit/UIProcess/wpe/AcceleratedBackingStore.cpp
+index 4c9c2679..f996b987 100644
+--- a/Source/WebKit/UIProcess/wpe/AcceleratedBackingStore.cpp
++++ b/Source/WebKit/UIProcess/wpe/AcceleratedBackingStore.cpp
+@@ -217,8 +217,10 @@ static Expected<SkImageInfo, String> getImageInfoFromBuffer(const  GRefPtr<WPEBu
+     if (WPE_IS_BUFFER_DMA_BUF(buffer.get())) {
+         auto* dmaBuffer = WPE_BUFFER_DMA_BUF(buffer.get());
+         SkAlphaType alphaType = kPremul_SkAlphaType;
++#if OS(ANDROID) || USE(LIBDRM)
+         if (wpe_buffer_dma_buf_get_format(dmaBuffer) == DRM_FORMAT_XRGB8888)
+             alphaType = kOpaque_SkAlphaType;
++#endif
+         return SkImageInfo::Make(width, height, kBGRA_8888_SkColorType, alphaType, SkColorSpace::MakeSRGB());
+     }
+ 
+diff --git a/Source/WebKit/WPEPlatform/CMakeLists.txt b/Source/WebKit/WPEPlatform/CMakeLists.txt
+index d996a7ba..1c22014d 100644
+--- a/Source/WebKit/WPEPlatform/CMakeLists.txt
++++ b/Source/WebKit/WPEPlatform/CMakeLists.txt
+@@ -166,6 +166,11 @@ if (ENABLE_WPE_PLATFORM_HEADLESS)
+     list(APPEND WPEPlatform_LIBRARIES WPEPlatformHeadless)
+ endif ()
+ 
++if (ENABLE_WPE_PLATFORM_PEOS)
++    add_subdirectory(${WEBKIT_DIR}/WPEPlatform/wpe/peos)
++    list(APPEND WPEPlatform_LIBRARIES WPEPlatformPeOS)
++endif ()
++
+ if (ENABLE_WPE_PLATFORM_WAYLAND)
+     add_subdirectory(${WEBKIT_DIR}/WPEPlatform/wpe/wayland)
+     list(APPEND WPEPlatform_LIBRARIES WPEPlatformWayland)
+diff --git a/Source/WebKit/WPEPlatform/wpe/WPEExtensions.cpp b/Source/WebKit/WPEPlatform/wpe/WPEExtensions.cpp
+index bd355a0c..7e1db43d 100644
+--- a/Source/WebKit/WPEPlatform/wpe/WPEExtensions.cpp
++++ b/Source/WebKit/WPEPlatform/wpe/WPEExtensions.cpp
+@@ -43,6 +43,10 @@
+ #include "wpe/wayland/WPEDisplayWayland.h"
+ #endif
+ 
++#if ENABLE(WPE_PLATFORM_PEOS)
++#include "wpe/peos/WPEDisplayPeOS.h"
++#endif
++
+ void wpeEnsureExtensionPointsRegistered()
+ {
+     static std::once_flag onceFlag;
+@@ -78,6 +82,9 @@ void wpeEnsureExtensionPointsLoaded()
+ #endif
+ #if ENABLE(WPE_PLATFORM_WAYLAND)
+         g_type_ensure(wpe_display_wayland_get_type());
++#endif
++#if ENABLE(WPE_PLATFORM_PEOS)
++        g_type_ensure(wpe_display_peos_get_type());
+ #endif
+     });
+ }
+diff --git a/Source/WebKit/WPEPlatform/wpe/peos/CMakeLists.txt b/Source/WebKit/WPEPlatform/wpe/peos/CMakeLists.txt
+new file mode 100755
+index 00000000..bebbfdd4
+--- /dev/null
++++ b/Source/WebKit/WPEPlatform/wpe/peos/CMakeLists.txt
+@@ -0,0 +1,30 @@
++set(WPEPlatformPeOS_SOURCES
++    ${WEBKIT_DIR}/WPEPlatform/wpe/peos/WPEDisplayPeOS.cpp
++    ${WEBKIT_DIR}/WPEPlatform/wpe/peos/WPEToplevelPeOS.cpp
++    ${WEBKIT_DIR}/WPEPlatform/wpe/peos/WPEViewPeOS.cpp
++)
++
++set(WPEPlatformPeOS_INSTALLED_HEADERS
++    ${WEBKIT_DIR}/WPEPlatform/wpe/peos/wpe-peos.h
++    ${WEBKIT_DIR}/WPEPlatform/wpe/peos/WPEDisplayPeOS.h
++    ${WEBKIT_DIR}/WPEPlatform/wpe/peos/WPEToplevelPeOS.h
++    ${WEBKIT_DIR}/WPEPlatform/wpe/peos/WPEViewPeOS.h
++)
++
++set(WPEPlatformPeOS_PRIVATE_INCLUDE_DIRECTORIES
++    "${WPEPlatform_PRIVATE_INCLUDE_DIRECTORIES}"
++    "${WEBKIT_DIR}/WPEPlatform/wpe/peos"
++)
++
++# PeOS's display: the page in the app's Starlight window (SLUI, libpeos)
++add_library(WPEPlatformPeOS OBJECT ${WPEPlatformPeOS_SOURCES})
++target_compile_options(WPEPlatformPeOS PRIVATE ${DEVELOPER_MODE_CXX_FLAGS})
++target_include_directories(WPEPlatformPeOS PRIVATE ${WPEPlatformPeOS_PRIVATE_INCLUDE_DIRECTORIES})
++target_include_directories(WPEPlatformPeOS SYSTEM PRIVATE ${WPEPlatform_SYSTEM_INCLUDE_DIRECTORIES})
++target_link_libraries(WPEPlatformPeOS ${WPEPlatform_LIBRARIES})
++add_dependencies(WPEPlatformPeOS WPEPlatformGeneratedEnumTypesHeader)
++
++install(FILES ${WPEPlatformPeOS_INSTALLED_HEADERS}
++        DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/wpe-webkit-${WPE_API_VERSION}/wpe-platform/wpe/peos"
++        COMPONENT "Development"
++)
+diff --git a/Source/WebKit/WPEPlatform/wpe/peos/WPEDisplayPeOS.cpp b/Source/WebKit/WPEPlatform/wpe/peos/WPEDisplayPeOS.cpp
+new file mode 100755
+index 00000000..1d6d2244
+--- /dev/null
++++ b/Source/WebKit/WPEPlatform/wpe/peos/WPEDisplayPeOS.cpp
+@@ -0,0 +1,706 @@
++/*
++ * Copyright (C) 2026 PeOS
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions
++ * are met:
++ * 1. Redistributions of source code must retain the above copyright
++ *    notice, this list of conditions and the following disclaimer.
++ * 2. Redistributions in binary form must reproduce the above copyright
++ *    notice, this list of conditions and the following disclaimer in the
++ *    documentation and/or other materials provided with the distribution.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE AUTHORS ``AS IS'' AND ANY EXPRESS OR
++ * IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES
++ * OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED.
++ * IN NO EVENT SHALL THE AUTHORS BE LIABLE FOR ANY DIRECT, INDIRECT,
++ * INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT
++ * NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
++ * DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
++ * THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
++ * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF
++ * THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
++ */
++
++// PeOS's display (docs/webkit-port-plan.md, phase 4): the page is the body
++// of the app's Starlight window. Starlight writes the window's events on
++// the app's standard input and reads its frames from the standard output
++// (SLUI, <peos/starlight_ui.h>); the page's pixels are the window's own, in
++// shared memory (slui_pixels_open). Nothing runs while nothing happens: a
++// GLib source waits on the standard input.
++
++#include "config.h"
++#include "WPEDisplayPeOS.h"
++
++#include "WPEExtensions.h"
++#include "WPEPeOSPrivate.h"
++#include "WPEToplevelPeOS.h"
++#include "WPEViewPeOS.h"
++#include <cstdio>
++#include <cstring>
++#include <utility>
++#include <glib-unix.h>
++#include <peos/starlight_ui.h>
++#include <wtf/glib/GRefPtr.h>
++#include <wtf/glib/WTFGType.h>
++
++// ---- the keys: PeOS's PC set-1 codes, US names; the characters typed come
++// from Starlight (SLUI_EVENT_CHAR), in the user's layout ----
++
++#define WPE_TYPE_KEYMAP_PEOS (wpe_keymap_peos_get_type())
++G_DECLARE_FINAL_TYPE(WPEKeymapPeOS, wpe_keymap_peos, WPE, KEYMAP_PEOS, WPEKeymap)
++
++struct _WPEKeymapPeOSPrivate {
++};
++WEBKIT_DEFINE_FINAL_TYPE(WPEKeymapPeOS, wpe_keymap_peos, WPE_TYPE_KEYMAP, WPEKeymap)
++
++// The key's name with no character: what a key that types nothing is
++// called (WPEKeysyms.h's values), 0 for a key that types one.
++static guint keyvalOfKey(uint16_t code, uint16_t mods)
++{
++    bool keypad = mods & SLUI_MOD_KEYPAD;
++    switch (code) {
++    case 0x01: return WPE_KEY_Escape;
++    case 0x0E: return WPE_KEY_BackSpace;
++    case 0x0F: return (mods & SLUI_MOD_SHIFT) ? WPE_KEY_ISO_Left_Tab : WPE_KEY_Tab;
++    case 0x1C: return keypad ? WPE_KEY_KP_Enter : WPE_KEY_Return;
++    case 0xE01C: return WPE_KEY_KP_Enter;
++    case 0x1D: return WPE_KEY_Control_L;
++    case 0xE01D: return WPE_KEY_Control_R;
++    case 0x2A: return WPE_KEY_Shift_L;
++    case 0x36: return WPE_KEY_Shift_R;
++    case 0x38: return WPE_KEY_Alt_L;
++    case 0xE038: return WPE_KEY_Alt_R;
++    case 0x3A: return WPE_KEY_Caps_Lock;
++    case 0x45: return WPE_KEY_Num_Lock;
++    case 0x46: return WPE_KEY_Scroll_Lock;
++    case 0xE05B: return WPE_KEY_Super_L;
++    case 0xE05C: return WPE_KEY_Super_R;
++    case 0xE05D: return WPE_KEY_Menu;
++    case 0x57: return WPE_KEY_F11;
++    case 0x58: return WPE_KEY_F12;
++    default: break;
++    }
++    if (code >= 0x3B && code <= 0x44)
++        return WPE_KEY_F1 + (code - 0x3B);
++    // the navigation keys: PeOS gives them also without the 0xE0
++    if (code >= 0xE047 && code <= 0xE053)
++        code -= 0xE000;
++    else if (keypad)
++        return 0;   // the keypad's digits type: their character comes
++    switch (code) {
++    case 0x47: return WPE_KEY_Home;
++    case 0x48: return WPE_KEY_Up;
++    case 0x49: return WPE_KEY_Page_Up;
++    case 0x4B: return WPE_KEY_Left;
++    case 0x4D: return WPE_KEY_Right;
++    case 0x4F: return WPE_KEY_End;
++    case 0x50: return WPE_KEY_Down;
++    case 0x51: return WPE_KEY_Page_Down;
++    case 0x52: return WPE_KEY_Insert;
++    case 0x53: return WPE_KEY_Delete;
++    default: return 0;
++    }
++}
++
++// The character a key types on a US keyboard, for the keys whose character
++// Starlight does not send (Ctrl+A and the other shortcuts).
++static guint keyvalOfCharacterKey(uint16_t code, bool shift)
++{
++    static const char plain[] = "\0\0" "1234567890-=" "\0\0" "qwertyuiop[]" "\0\0" "asdfghjkl;'`" "\0\\" "zxcvbnm,./";
++    static const char shifted[] = "\0\0" "!@#$%^&*()_+" "\0\0" "QWERTYUIOP{}" "\0\0" "ASDFGHJKL:\"~" "\0|" "ZXCVBNM<>?";
++    if (code == 0x39)
++        return WPE_KEY_space;
++    if (code >= sizeof(plain) - 1)
++        return 0;
++    char c = shift ? shifted[code] : plain[code];
++    return c ? wpe_unicode_to_keyval(static_cast<unsigned char>(c)) : 0;
++}
++
++// The key's code as WebKit's other backends give it (evdev + 8).
++static guint hardwareKeycode(uint16_t code)
++{
++    switch (code) {
++    case 0xE01C: return 96 + 8;
++    case 0xE01D: return 97 + 8;
++    case 0xE038: return 100 + 8;
++    case 0xE047: return 102 + 8;
++    case 0xE048: return 103 + 8;
++    case 0xE049: return 104 + 8;
++    case 0xE04B: return 105 + 8;
++    case 0xE04D: return 106 + 8;
++    case 0xE04F: return 107 + 8;
++    case 0xE050: return 108 + 8;
++    case 0xE051: return 109 + 8;
++    case 0xE052: return 110 + 8;
++    case 0xE053: return 111 + 8;
++    case 0xE05B: return 125 + 8;
++    case 0xE05C: return 126 + 8;
++    case 0xE05D: return 127 + 8;
++    default: return code < 0x80 ? code + 8u : 0u;
++    }
++}
++
++static gboolean wpeKeymapPeOSGetEntriesForKeyval(WPEKeymap*, guint, WPEKeymapEntry**, guint*)
++{
++    return FALSE;
++}
++
++static gboolean wpeKeymapPeOSTranslateKeyboardState(WPEKeymap*, guint keycode, WPEModifiers modifiers, int, guint* keyval, int* effectiveGroup, int* level, WPEModifiers* consumedModifiers)
++{
++    if (keycode < 8)
++        return FALSE;
++    uint16_t code = keycode - 8;
++    bool shift = modifiers & WPE_MODIFIER_KEYBOARD_SHIFT;
++    guint value = keyvalOfKey(code, shift ? SLUI_MOD_SHIFT : 0);
++    if (!value)
++        value = keyvalOfCharacterKey(code, shift);
++    if (!value)
++        return FALSE;
++    if (keyval)
++        *keyval = value;
++    if (effectiveGroup)
++        *effectiveGroup = 0;
++    if (level)
++        *level = shift ? 1 : 0;
++    if (consumedModifiers)
++        *consumedModifiers = shift ? WPE_MODIFIER_KEYBOARD_SHIFT : static_cast<WPEModifiers>(0);
++    return TRUE;
++}
++
++static WPEModifiers s_keyboardModifiers;
++
++static WPEModifiers wpeKeymapPeOSGetModifiers(WPEKeymap*)
++{
++    return s_keyboardModifiers;
++}
++
++static void wpe_keymap_peos_class_init(WPEKeymapPeOSClass* keymapPeOSClass)
++{
++    WPEKeymapClass* keymapClass = WPE_KEYMAP_CLASS(keymapPeOSClass);
++    keymapClass->get_entries_for_keyval = wpeKeymapPeOSGetEntriesForKeyval;
++    keymapClass->translate_keyboard_state = wpeKeymapPeOSTranslateKeyboardState;
++    keymapClass->get_modifiers = wpeKeymapPeOSGetModifiers;
++}
++
++// ---- the clipboard: Starlight's, one text. WebKit's copies go to it
++// (slui_clipboard_copy); to paste, its text is asked for first
++// (slui_clipboard_request) and comes as SLUI_EVENT_CLIPBOARD ----
++
++#define WPE_TYPE_CLIPBOARD_PEOS (wpe_clipboard_peos_get_type())
++G_DECLARE_FINAL_TYPE(WPEClipboardPeOS, wpe_clipboard_peos, WPE, CLIPBOARD_PEOS, WPEClipboard)
++
++struct _WPEClipboardPeOSPrivate {
++    GRefPtr<GBytes> text; // what Starlight's clipboard held when last asked
++};
++WEBKIT_DEFINE_FINAL_TYPE(WPEClipboardPeOS, wpe_clipboard_peos, WPE_TYPE_CLIPBOARD, WPEClipboard)
++
++static GBytes* wpeClipboardPeOSRead(WPEClipboard* clipboard, const char* format)
++{
++    auto* priv = WPE_CLIPBOARD_PEOS(clipboard)->priv;
++    if (!priv->text || !g_str_has_prefix(format, "text/plain"))
++        return nullptr;
++    return g_bytes_ref(priv->text.get());
++}
++
++static void wpeClipboardPeOSChanged(WPEClipboard* clipboard, GPtrArray* formats, gboolean isLocal, WPEClipboardContent* content)
++{
++    WPE_CLIPBOARD_CLASS(wpe_clipboard_peos_parent_class)->changed(clipboard, formats, isLocal, content);
++    // WebKit copied: the text to Starlight's clipboard, for every app
++    if (isLocal && content) {
++        if (const char* text = wpe_clipboard_content_get_text(content))
++            slui_clipboard_copy(text, strlen(text));
++    }
++}
++
++static void wpe_clipboard_peos_class_init(WPEClipboardPeOSClass* clipboardPeOSClass)
++{
++    WPEClipboardClass* clipboardClass = WPE_CLIPBOARD_CLASS(clipboardPeOSClass);
++    clipboardClass->read = wpeClipboardPeOSRead;
++    clipboardClass->changed = wpeClipboardPeOSChanged;
++}
++
++// Starlight's clipboard holds this text now: what a paste reads.
++static void clipboardFromStarlight(WPEClipboard* clipboard, const char* text, size_t length)
++{
++    WPE_CLIPBOARD_PEOS(clipboard)->priv->text = adoptGRef(g_bytes_new(text, length));
++    GRefPtr<GPtrArray> formats = adoptGRef(g_ptr_array_new());
++    g_ptr_array_add(formats.get(), const_cast<char*>(g_intern_static_string("text/plain")));
++    g_ptr_array_add(formats.get(), const_cast<char*>(g_intern_static_string("text/plain;charset=utf-8")));
++    // null-terminated, the terminator not counted (as WPEClipboard's own)
++    g_ptr_array_add(formats.get(), nullptr);
++    g_ptr_array_set_size(formats.get(), formats->len - 1);
++    WPE_CLIPBOARD_GET_CLASS(clipboard)->changed(clipboard, formats.get(), FALSE, nullptr);
++}
++
++// ---- the display ----
++
++struct _WPEDisplayPeOSPrivate {
++    GRefPtr<GSource> inputSource;
++    GRefPtr<WPEKeymap> keymap;
++    GRefPtr<WPEClipboard> clipboard;
++    bool pastePending; // Caps+S: Starlight's text asked for, then pasted
++    WPEView* view; // weak
++    uint32_t bodyWidth;
++    uint32_t bodyHeight;
++    uint32_t surfaceWidth;
++    uint32_t surfaceHeight;
++    bool pixelsReady;
++    bool pointerInside;
++    unsigned buttons;
++    double pointerX;
++    double pointerY;
++    guint32 lastPressTime;
++    unsigned lastPressButton;
++    unsigned pressCount;
++    // a key pressed whose character may follow (SLUI_EVENT_CHAR comes
++    // after the KEY_DOWN): sent when the next event says which
++    bool keyPending;
++    uint16_t pendingCode;
++    uint16_t pendingMods;
++    guint32 pendingTime;
++    guint pendingTimer; // sends the key if no character came (a shortcut)
++    guint keyvalDown[0x100]; // what each key was called when pressed
++};
++WEBKIT_DEFINE_FINAL_TYPE_WITH_CODE(WPEDisplayPeOS, wpe_display_peos, WPE_TYPE_DISPLAY, WPEDisplay,
++    wpeEnsureExtensionPointsRegistered();
++    g_io_extension_point_implement(WPE_DISPLAY_EXTENSION_POINT_NAME, g_define_type_id, "peos", 100))
++
++static guint32 eventTime()
++{
++    return static_cast<guint32>(g_get_monotonic_time() / 1000);
++}
++
++static WPEModifiers modifiersOf(uint16_t mods, unsigned buttons)
++{
++    unsigned m = 0;
++    if (mods & SLUI_MOD_SHIFT)
++        m |= WPE_MODIFIER_KEYBOARD_SHIFT;
++    if (mods & SLUI_MOD_CTRL)
++        m |= WPE_MODIFIER_KEYBOARD_CONTROL;
++    if (mods & SLUI_MOD_ALT)
++        m |= WPE_MODIFIER_KEYBOARD_ALT;
++    if (mods & SLUI_MOD_SUPER)
++        m |= WPE_MODIFIER_KEYBOARD_META;
++    if (buttons & 1)
++        m |= WPE_MODIFIER_POINTER_BUTTON1;
++    if (buttons & 4)
++        m |= WPE_MODIFIER_POINTER_BUTTON2;
++    if (buttons & 2)
++        m |= WPE_MODIFIER_POINTER_BUTTON3;
++    return static_cast<WPEModifiers>(m);
++}
++
++// The window's frame: the page's pixels over the whole body.
++static void sendFrame(WPEDisplayPeOS* display)
++{
++    auto* priv = display->priv;
++    uint32_t w = priv->bodyWidth, h = priv->bodyHeight;
++    slui_begin_frame();
++    if (priv->pixelsReady && w && h)
++        slui_pixels(0, 0, w, h, 0, 0);
++    else
++        slui_rect(0, 0, w ? w : 1, h ? h : 1, 255, 255, 255);
++    slui_end_frame();
++}
++
++static void sendKey(WPEDisplayPeOS* display, WPEEventType type, uint16_t code, uint16_t mods, guint keyval, guint32 time)
++{
++    auto* priv = display->priv;
++    s_keyboardModifiers = modifiersOf(mods, 0);
++    if (!priv->view || !keyval)
++        return;
++    GRefPtr<WPEEvent> event = adoptGRef(wpe_event_keyboard_new(type, priv->view, WPE_INPUT_SOURCE_KEYBOARD, time,
++        modifiersOf(mods, priv->buttons), hardwareKeycode(code), keyval));
++    wpe_view_event(priv->view, event.get());
++}
++
++// The key pressed before, with no character after it: its own name, or
++// the character its key types on a US keyboard (a shortcut).
++static void flushPendingKey(WPEDisplayPeOS* display)
++{
++    auto* priv = display->priv;
++    if (priv->pendingTimer) {
++        g_source_remove(priv->pendingTimer);
++        priv->pendingTimer = 0;
++    }
++    if (!priv->keyPending)
++        return;
++    priv->keyPending = false;
++    uint16_t code = priv->pendingCode;
++    guint keyval = keyvalOfKey(code, priv->pendingMods);
++    if (!keyval)
++        keyval = keyvalOfCharacterKey(code, priv->pendingMods & SLUI_MOD_SHIFT);
++    priv->keyvalDown[code & 0xFF] = keyval;
++    sendKey(display, WPE_EVENT_KEYBOARD_KEY_DOWN, code, priv->pendingMods, keyval, priv->pendingTime);
++}
++
++// One of WebKit's editing shortcuts (WebEditorClientWPE: Ctrl+C copies,
++// Ctrl+V pastes, Ctrl+X cuts, Ctrl+Z undoes, Ctrl+Y redoes): what PeOS's
++// clipboard keys (Caps+A, Caps+S, Caps+D, Caps+Z, Caps+Y) do in a page.
++static void sendEditingShortcut(WPEDisplayPeOS* display, char letter)
++{
++    auto* priv = display->priv;
++    if (!priv->view)
++        return;
++    static const char row[] = "qwertyuiop\0\0\0\0asdfghjkl\0\0\0\0\0zxcvbnm";
++    const char* at = static_cast<const char*>(memchr(row, letter, sizeof(row) - 1));
++    guint keycode = at ? hardwareKeycode(0x10 + (at - row)) : 0;
++    guint keyval = wpe_unicode_to_keyval(static_cast<unsigned char>(letter));
++    guint32 time = eventTime();
++    auto modifiers = static_cast<WPEModifiers>(WPE_MODIFIER_KEYBOARD_CONTROL);
++    for (auto type : { WPE_EVENT_KEYBOARD_KEY_DOWN, WPE_EVENT_KEYBOARD_KEY_UP }) {
++        GRefPtr<WPEEvent> event = adoptGRef(wpe_event_keyboard_new(type, priv->view, WPE_INPUT_SOURCE_KEYBOARD, time, modifiers, keycode, keyval));
++        wpe_view_event(priv->view, event.get());
++    }
++}
++
++static void layout(WPEDisplayPeOS* display)
++{
++    auto* priv = display->priv;
++    uint32_t w = 0, h = 0;
++    slui_viewport(&w, &h);
++    if (!w || !h)
++        return;
++    if (w > priv->surfaceWidth || h > priv->surfaceHeight || !priv->pixelsReady) {
++        // a little more than the body: a window grown a little keeps them
++        if (w > priv->surfaceWidth)
++            priv->surfaceWidth = w + 64;
++        if (h > priv->surfaceHeight)
++            priv->surfaceHeight = h + 64;
++        priv->pixelsReady = false;
++        slui_pixels_open(priv->surfaceWidth, priv->surfaceHeight);
++    }
++    if (w != priv->bodyWidth || h != priv->bodyHeight) {
++        priv->bodyWidth = w;
++        priv->bodyHeight = h;
++        if (priv->view) {
++            if (auto* toplevel = wpe_view_get_toplevel(priv->view))
++                wpe_toplevel_resized(toplevel, w, h);
++            wpe_view_resized(priv->view, w, h);
++        }
++    }
++    sendFrame(display);
++}
++
++static void pointerEvent(WPEDisplayPeOS* display, const slui_event_t& ev)
++{
++    auto* priv = display->priv;
++    WPEView* view = priv->view;
++    if (!view)
++        return;
++    guint32 time = eventTime();
++    double x = static_cast<int32_t>(ev.value), y = static_cast<int32_t>(ev.value2);
++    WPEModifiers modifiers = modifiersOf(ev.mods, priv->buttons);
++    if (!priv->pointerInside) {
++        priv->pointerInside = true;
++        GRefPtr<WPEEvent> enter = adoptGRef(wpe_event_pointer_move_new(WPE_EVENT_POINTER_ENTER, view, WPE_INPUT_SOURCE_MOUSE, time, modifiers, x, y, 0, 0));
++        wpe_view_event(view, enter.get());
++    }
++    if (ev.id == SLUI_POINTER_WHEEL) {
++        // a notch up: positive for SLUI and for WPE (whose Wayland backend
++        // turns the compositor's down-positive values round)
++        GRefPtr<WPEEvent> scroll = adoptGRef(wpe_event_scroll_new(view, WPE_INPUT_SOURCE_MOUSE, time, modifiers, 0, static_cast<double>(ev.wheel), FALSE, FALSE, x, y));
++        wpe_view_event(view, scroll.get());
++        return;
++    }
++    if (x != priv->pointerX || y != priv->pointerY) {
++        double dx = x - priv->pointerX, dy = y - priv->pointerY;
++        priv->pointerX = x;
++        priv->pointerY = y;
++        GRefPtr<WPEEvent> move = adoptGRef(wpe_event_pointer_move_new(WPE_EVENT_POINTER_MOVE, view, WPE_INPUT_SOURCE_MOUSE, time, modifiers, x, y, dx, dy));
++        wpe_view_event(view, move.get());
++    }
++    // SLUI's bits: 0 left, 1 right, 2 middle; WPE's buttons: 1 left, 2 middle, 3 right
++    static const unsigned wpeButton[3] = { 1, 3, 2 };
++    unsigned held = ev.keycode & 7u, changed = held ^ priv->buttons;
++    for (unsigned b = 0; b < 3; b++) {
++        if (!(changed & (1u << b)))
++            continue;
++        bool down = held & (1u << b);
++        if (down) {
++            if (priv->lastPressButton == wpeButton[b] && time - priv->lastPressTime < 400)
++                priv->pressCount++;
++            else
++                priv->pressCount = 1;
++            priv->lastPressTime = time;
++            priv->lastPressButton = wpeButton[b];
++        }
++        priv->buttons ^= 1u << b;
++        GRefPtr<WPEEvent> button = adoptGRef(wpe_event_pointer_button_new(down ? WPE_EVENT_POINTER_DOWN : WPE_EVENT_POINTER_UP, view,
++            WPE_INPUT_SOURCE_MOUSE, time, modifiersOf(ev.mods, priv->buttons), wpeButton[b], x, y, down ? priv->pressCount : 0));
++        wpe_view_event(view, button.get());
++    }
++}
++
++static void handleEvent(WPEDisplayPeOS* display, const slui_event_t& ev)
++{
++    auto* priv = display->priv;
++    if (priv->keyPending && ev.type == SLUI_EVENT_CHAR && ev.value) {
++        // the character the key typed, in the user's layout
++        priv->keyPending = false;
++        if (priv->pendingTimer) {
++            g_source_remove(priv->pendingTimer);
++            priv->pendingTimer = 0;
++        }
++        guint keyval = wpe_unicode_to_keyval(ev.value);
++        priv->keyvalDown[priv->pendingCode & 0xFF] = keyval;
++        sendKey(display, WPE_EVENT_KEYBOARD_KEY_DOWN, priv->pendingCode, priv->pendingMods, keyval, priv->pendingTime);
++        return;
++    }
++    flushPendingKey(display);
++    switch (ev.type) {
++    case SLUI_EVENT_RESIZE:
++        layout(display);
++        break;
++    case SLUI_EVENT_PIXELS:
++        priv->pixelsReady = ev.value > 0 && ev.value2 > 0;
++        sendFrame(display);
++        if (priv->pixelsReady && priv->view)
++            wpeViewPeOSRedraw(WPE_VIEW_PEOS(priv->view));
++        break;
++    case SLUI_EVENT_KEY_DOWN:
++    case SLUI_EVENT_KEY_REPEAT: {
++        guint keyval = keyvalOfKey(ev.keycode, ev.mods);
++        if (keyval) {
++            priv->keyvalDown[ev.keycode & 0xFF] = keyval;
++            sendKey(display, WPE_EVENT_KEYBOARD_KEY_DOWN, ev.keycode, ev.mods, keyval, eventTime());
++        } else {
++            priv->keyPending = true;
++            priv->pendingCode = ev.keycode;
++            priv->pendingMods = ev.mods;
++            priv->pendingTime = eventTime();
++        }
++        break;
++    }
++    case SLUI_EVENT_KEY_UP: {
++        guint keyval = priv->keyvalDown[ev.keycode & 0xFF];
++        if (!keyval)
++            keyval = keyvalOfKey(ev.keycode, ev.mods);
++        if (!keyval)
++            keyval = keyvalOfCharacterKey(ev.keycode, ev.mods & SLUI_MOD_SHIFT);
++        priv->keyvalDown[ev.keycode & 0xFF] = 0;
++        sendKey(display, WPE_EVENT_KEYBOARD_KEY_UP, ev.keycode, ev.mods, keyval, eventTime());
++        break;
++    }
++    case SLUI_EVENT_CHAR:
++        // a character with no key before it (a dictation, a picker): typed
++        if (ev.value >= 32 && ev.value != 127) {
++            guint keyval = wpe_unicode_to_keyval(ev.value);
++            guint32 time = eventTime();
++            sendKey(display, WPE_EVENT_KEYBOARD_KEY_DOWN, 0, ev.mods, keyval, time);
++            sendKey(display, WPE_EVENT_KEYBOARD_KEY_UP, 0, ev.mods, keyval, time);
++        }
++        break;
++    case SLUI_EVENT_POINTER:
++        pointerEvent(display, ev);
++        break;
++    case SLUI_EVENT_ACTIVE:
++        if (priv->view) {
++            if (ev.value)
++                wpe_view_focus_in(priv->view);
++            else
++                wpe_view_focus_out(priv->view);
++        }
++        break;
++    case SLUI_EVENT_CLIPCMD:
++        switch (ev.value) {
++        case SLUI_CLIP_COPY:
++            sendEditingShortcut(display, 'c');
++            break;
++        case SLUI_CLIP_CUT:
++            sendEditingShortcut(display, 'x');
++            break;
++        case SLUI_CLIP_UNDO:
++            sendEditingShortcut(display, 'z');
++            break;
++        case SLUI_CLIP_REDO:
++            sendEditingShortcut(display, 'y');
++            break;
++        case SLUI_CLIP_PASTE:
++            priv->pastePending = true;
++            slui_clipboard_request();
++            break;
++        default:
++            break;
++        }
++        break;
++    case SLUI_EVENT_CLIPBOARD:
++        clipboardFromStarlight(wpe_display_get_clipboard(WPE_DISPLAY(display)), ev.text ? ev.text : "", ev.text ? ev.text_len : 0);
++        if (std::exchange(priv->pastePending, false))
++            sendEditingShortcut(display, 'v');
++        break;
++    case SLUI_EVENT_CLOSE_REQUEST:
++        if (priv->view) {
++            if (auto* toplevel = wpe_view_get_toplevel(priv->view))
++                wpe_toplevel_closed(toplevel);
++        }
++        break;
++    default:
++        break;
++    }
++}
++
++static void pump(WPEDisplayPeOS* display)
++{
++    slui_event_t ev;
++    while (slui_poll_event(&ev))
++        handleEvent(display, ev);
++    // A key's character can come in the next read: the key waits for it a
++    // little (sent at once, the key and then its character typed twice).
++    auto* priv = display->priv;
++    if (priv->keyPending && !priv->pendingTimer) {
++        priv->pendingTimer = g_timeout_add(60, [](gpointer data) -> gboolean {
++            auto* display = WPE_DISPLAY_PEOS(data);
++            display->priv->pendingTimer = 0;
++            flushPendingKey(display);
++            return G_SOURCE_REMOVE;
++        }, display);
++    }
++}
++
++static gboolean wpeDisplayPeOSConnect(WPEDisplay* display, GError** error)
++{
++    auto* displayPeOS = WPE_DISPLAY_PEOS(display);
++    auto* priv = displayPeOS->priv;
++    // Starlight reads the frames from the standard output, a line each
++    setvbuf(stdout, nullptr, _IOLBF, 0);
++    // Hello: Starlight answers with the body's size, then the pixels
++    sendFrame(displayPeOS);
++    for (int i = 0; i < 300 && !(priv->bodyWidth && priv->pixelsReady); i++) {
++        slui_event_t ev;
++        if (slui_wait_event(&ev, 10))
++            handleEvent(displayPeOS, ev);
++        if (!priv->bodyWidth)
++            layout(displayPeOS);
++    }
++    if (!slui_host_protocol_version() || !priv->bodyWidth) {
++        g_set_error_literal(error, WPE_DISPLAY_ERROR, WPE_DISPLAY_ERROR_CONNECTION_FAILED, "Not in a Starlight window");
++        return FALSE;
++    }
++
++    priv->inputSource = adoptGRef(g_unix_fd_source_new(0, G_IO_IN));
++    g_source_set_name(priv->inputSource.get(), "WPE PeOS window events");
++    g_source_set_callback(priv->inputSource.get(), reinterpret_cast<GSourceFunc>(+[](int, GIOCondition, gpointer userData) -> gboolean {
++        pump(WPE_DISPLAY_PEOS(userData));
++        return G_SOURCE_CONTINUE;
++    }), display, nullptr);
++    g_source_attach(priv->inputSource.get(), g_main_context_get_thread_default());
++    // what slui_wait_event read past the size: at the next turn
++    g_idle_add_once([](gpointer userData) {
++        pump(WPE_DISPLAY_PEOS(userData));
++    }, display);
++    return TRUE;
++}
++
++static void wpeDisplayPeOSDispose(GObject* object)
++{
++    auto* priv = WPE_DISPLAY_PEOS(object)->priv;
++    if (priv->inputSource) {
++        g_source_destroy(priv->inputSource.get());
++        priv->inputSource = nullptr;
++    }
++    if (priv->pendingTimer) {
++        g_source_remove(priv->pendingTimer);
++        priv->pendingTimer = 0;
++    }
++    priv->keymap = nullptr;
++    priv->clipboard = nullptr;
++    G_OBJECT_CLASS(wpe_display_peos_parent_class)->dispose(object);
++}
++
++static WPEView* wpeDisplayPeOSCreateView(WPEDisplay* display)
++{
++    return WPE_VIEW(g_object_new(WPE_TYPE_VIEW_PEOS, "display", display, nullptr));
++}
++
++static WPEToplevel* wpeDisplayPeOSCreateToplevel(WPEDisplay* display, guint)
++{
++    auto* toplevel = WPE_TOPLEVEL(g_object_new(WPE_TYPE_TOPLEVEL_PEOS, "display", display, nullptr));
++    auto* priv = WPE_DISPLAY_PEOS(display)->priv;
++    if (priv->bodyWidth)
++        wpe_toplevel_resized(toplevel, priv->bodyWidth, priv->bodyHeight);
++    return toplevel;
++}
++
++static gpointer wpeDisplayPeOSGetEGLDisplay(WPEDisplay*, GError** error)
++{
++    // the page is drawn on the CPU (Skia) for now: OpenGL is phase 7
++    g_set_error_literal(error, WPE_EGL_ERROR, WPE_EGL_ERROR_NOT_AVAILABLE, "PeOS has no EGL yet");
++    return nullptr;
++}
++
++static WPEKeymap* wpeDisplayPeOSGetKeymap(WPEDisplay* display)
++{
++    auto* priv = WPE_DISPLAY_PEOS(display)->priv;
++    if (!priv->keymap)
++        priv->keymap = adoptGRef(WPE_KEYMAP(g_object_new(WPE_TYPE_KEYMAP_PEOS, nullptr)));
++    return priv->keymap.get();
++}
++
++static WPEClipboard* wpeDisplayPeOSGetClipboard(WPEDisplay* display)
++{
++    auto* priv = WPE_DISPLAY_PEOS(display)->priv;
++    if (!priv->clipboard)
++        priv->clipboard = adoptGRef(WPE_CLIPBOARD(g_object_new(WPE_TYPE_CLIPBOARD_PEOS, "display", display, nullptr)));
++    return priv->clipboard.get();
++}
++
++static void wpe_display_peos_class_init(WPEDisplayPeOSClass* displayPeOSClass)
++{
++    GObjectClass* objectClass = G_OBJECT_CLASS(displayPeOSClass);
++    objectClass->dispose = wpeDisplayPeOSDispose;
++
++    WPEDisplayClass* displayClass = WPE_DISPLAY_CLASS(displayPeOSClass);
++    displayClass->connect = wpeDisplayPeOSConnect;
++    displayClass->create_view = wpeDisplayPeOSCreateView;
++    displayClass->create_toplevel = wpeDisplayPeOSCreateToplevel;
++    displayClass->get_egl_display = wpeDisplayPeOSGetEGLDisplay;
++    displayClass->get_keymap = wpeDisplayPeOSGetKeymap;
++    displayClass->get_clipboard = wpeDisplayPeOSGetClipboard;
++}
++
++void wpeDisplayPeOSSetView(WPEDisplayPeOS* display, WPEView* view)
++{
++    auto* priv = display->priv;
++    priv->view = view;
++    if (view && priv->bodyWidth) {
++        if (auto* toplevel = wpe_view_get_toplevel(view))
++            wpe_toplevel_resized(toplevel, priv->bodyWidth, priv->bodyHeight);
++        wpe_view_resized(view, priv->bodyWidth, priv->bodyHeight);
++    }
++}
++
++uint32_t* wpeDisplayPeOSPixels(WPEDisplayPeOS* display, uint32_t* width, uint32_t* height, uint32_t* pitch)
++{
++    auto* priv = display->priv;
++    if (!priv->pixelsReady)
++        return nullptr;
++    uint32_t sw = 0, sh = 0;
++    uint32_t* pixels = slui_pixels_buffer(&sw, &sh, pitch);
++    *width = std::min(sw, priv->bodyWidth);
++    *height = std::min(sh, priv->bodyHeight);
++    return pixels;
++}
++
++void wpeDisplayPeOSDamage(WPEDisplayPeOS*, uint32_t x, uint32_t y, uint32_t width, uint32_t height)
++{
++    slui_pixels_damage(x, y, width, height);
++}
++
++void wpeDisplayPeOSSetCursor(WPEDisplayPeOS*, const char* name)
++{
++    slui_cursor_t cursor = SLUI_CURSOR_ARROW;
++    if (!g_strcmp0(name, "pointer"))
++        cursor = SLUI_CURSOR_HAND;
++    else if (!g_strcmp0(name, "text") || !g_strcmp0(name, "vertical-text"))
++        cursor = SLUI_CURSOR_TEXT;
++    else if (!g_strcmp0(name, "none"))
++        cursor = SLUI_CURSOR_NONE;
++    slui_pixels_cursor(cursor);
++}
++
++WPEDisplay* wpe_display_peos_new(void)
++{
++    return WPE_DISPLAY(g_object_new(WPE_TYPE_DISPLAY_PEOS, nullptr));
++}
+diff --git a/Source/WebKit/WPEPlatform/wpe/peos/WPEDisplayPeOS.h b/Source/WebKit/WPEPlatform/wpe/peos/WPEDisplayPeOS.h
+new file mode 100755
+index 00000000..32250b0e
+--- /dev/null
++++ b/Source/WebKit/WPEPlatform/wpe/peos/WPEDisplayPeOS.h
+@@ -0,0 +1,44 @@
++/*
++ * Copyright (C) 2026 PeOS
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions
++ * are met:
++ * 1. Redistributions of source code must retain the above copyright
++ *    notice, this list of conditions and the following disclaimer.
++ * 2. Redistributions in binary form must reproduce the above copyright
++ *    notice, this list of conditions and the following disclaimer in the
++ *    documentation and/or other materials provided with the distribution.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE AUTHORS ``AS IS'' AND ANY EXPRESS OR
++ * IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES
++ * OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED.
++ * IN NO EVENT SHALL THE AUTHORS BE LIABLE FOR ANY DIRECT, INDIRECT,
++ * INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT
++ * NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
++ * DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
++ * THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
++ * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF
++ * THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
++ */
++
++#ifndef WPEDisplayPeOS_h
++#define WPEDisplayPeOS_h
++
++#if !defined(__WPE_PEOS_H_INSIDE__) && !defined(BUILDING_WEBKIT)
++#error "Only <wpe/peos/wpe-peos.h> can be included directly."
++#endif
++
++#include <glib-object.h>
++#include <wpe/wpe-platform.h>
++
++G_BEGIN_DECLS
++
++#define WPE_TYPE_DISPLAY_PEOS (wpe_display_peos_get_type())
++WPE_API G_DECLARE_FINAL_TYPE (WPEDisplayPeOS, wpe_display_peos, WPE, DISPLAY_PEOS, WPEDisplay)
++
++WPE_API WPEDisplay *wpe_display_peos_new (void);
++
++G_END_DECLS
++
++#endif /* WPEDisplayPeOS_h */
+diff --git a/Source/WebKit/WPEPlatform/wpe/peos/WPEPeOSPrivate.h b/Source/WebKit/WPEPlatform/wpe/peos/WPEPeOSPrivate.h
+new file mode 100755
+index 00000000..538b6b09
+--- /dev/null
++++ b/Source/WebKit/WPEPlatform/wpe/peos/WPEPeOSPrivate.h
+@@ -0,0 +1,47 @@
++/*
++ * Copyright (C) 2026 PeOS
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions
++ * are met:
++ * 1. Redistributions of source code must retain the above copyright
++ *    notice, this list of conditions and the following disclaimer.
++ * 2. Redistributions in binary form must reproduce the above copyright
++ *    notice, this list of conditions and the following disclaimer in the
++ *    documentation and/or other materials provided with the distribution.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE AUTHORS ``AS IS'' AND ANY EXPRESS OR
++ * IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES
++ * OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED.
++ * IN NO EVENT SHALL THE AUTHORS BE LIABLE FOR ANY DIRECT, INDIRECT,
++ * INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT
++ * NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
++ * DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
++ * THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
++ * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF
++ * THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
++ */
++
++#pragma once
++
++#include "WPEDisplayPeOS.h"
++#include <cstdint>
++
++// What the view and the toplevel ask of PeOS's display: the window is the
++// body of one Starlight window (SLUI, <peos/starlight_ui.h>), whose pixels
++// are the app's, in shared memory.
++
++// The view the window's events go to (one window, one view).
++void wpeDisplayPeOSSetView(WPEDisplayPeOS*, WPEView*);
++// The window's pixels (XRGB8888, pitch bytes a row), nullptr until
++// Starlight gave them; their part of w x h shows the page.
++uint32_t* wpeDisplayPeOSPixels(WPEDisplayPeOS*, uint32_t* width, uint32_t* height, uint32_t* pitch);
++// The pixels changed there: Starlight shows them.
++void wpeDisplayPeOSDamage(WPEDisplayPeOS*, uint32_t x, uint32_t y, uint32_t width, uint32_t height);
++// The pointer Starlight shows over the page, from a CSS cursor's name.
++void wpeDisplayPeOSSetCursor(WPEDisplayPeOS*, const char* name);
++
++#include "WPEViewPeOS.h"
++// The page's last frame copied again into the window's pixels (Starlight
++// gave new ones: a larger window).
++void wpeViewPeOSRedraw(WPEViewPeOS*);
+diff --git a/Source/WebKit/WPEPlatform/wpe/peos/WPEToplevelPeOS.cpp b/Source/WebKit/WPEPlatform/wpe/peos/WPEToplevelPeOS.cpp
+new file mode 100755
+index 00000000..2378f9be
+--- /dev/null
++++ b/Source/WebKit/WPEPlatform/wpe/peos/WPEToplevelPeOS.cpp
+@@ -0,0 +1,55 @@
++/*
++ * Copyright (C) 2026 PeOS
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions
++ * are met:
++ * 1. Redistributions of source code must retain the above copyright
++ *    notice, this list of conditions and the following disclaimer.
++ * 2. Redistributions in binary form must reproduce the above copyright
++ *    notice, this list of conditions and the following disclaimer in the
++ *    documentation and/or other materials provided with the distribution.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE AUTHORS ``AS IS'' AND ANY EXPRESS OR
++ * IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES
++ * OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED.
++ * IN NO EVENT SHALL THE AUTHORS BE LIABLE FOR ANY DIRECT, INDIRECT,
++ * INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT
++ * NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
++ * DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
++ * THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
++ * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF
++ * THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
++ */
++
++// PeOS's toplevel: the app's Starlight window. Starlight decides its size
++// (the user moves and resizes it); WebKit's requests are wishes it ignores.
++
++#include "config.h"
++#include "WPEToplevelPeOS.h"
++
++#include <wtf/glib/WTFGType.h>
++
++struct _WPEToplevelPeOSPrivate {
++};
++WEBKIT_DEFINE_FINAL_TYPE(WPEToplevelPeOS, wpe_toplevel_peos, WPE_TYPE_TOPLEVEL, WPEToplevel)
++
++static void wpeToplevelPeOSConstructed(GObject* object)
++{
++    G_OBJECT_CLASS(wpe_toplevel_peos_parent_class)->constructed(object);
++    wpe_toplevel_state_changed(WPE_TOPLEVEL(object), WPE_TOPLEVEL_STATE_ACTIVE);
++}
++
++static gboolean wpeToplevelPeOSResize(WPEToplevel*, int, int)
++{
++    return FALSE;
++}
++
++static void wpe_toplevel_peos_class_init(WPEToplevelPeOSClass* toplevelPeOSClass)
++{
++    GObjectClass* objectClass = G_OBJECT_CLASS(toplevelPeOSClass);
++    objectClass->constructed = wpeToplevelPeOSConstructed;
++
++    WPEToplevelClass* toplevelClass = WPE_TOPLEVEL_CLASS(toplevelPeOSClass);
++    toplevelClass->resize = wpeToplevelPeOSResize;
++}
+diff --git a/Source/WebKit/WPEPlatform/wpe/peos/WPEToplevelPeOS.h b/Source/WebKit/WPEPlatform/wpe/peos/WPEToplevelPeOS.h
+new file mode 100755
+index 00000000..8affece6
+--- /dev/null
++++ b/Source/WebKit/WPEPlatform/wpe/peos/WPEToplevelPeOS.h
+@@ -0,0 +1,42 @@
++/*
++ * Copyright (C) 2026 PeOS
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions
++ * are met:
++ * 1. Redistributions of source code must retain the above copyright
++ *    notice, this list of conditions and the following disclaimer.
++ * 2. Redistributions in binary form must reproduce the above copyright
++ *    notice, this list of conditions and the following disclaimer in the
++ *    documentation and/or other materials provided with the distribution.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE AUTHORS ``AS IS'' AND ANY EXPRESS OR
++ * IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES
++ * OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED.
++ * IN NO EVENT SHALL THE AUTHORS BE LIABLE FOR ANY DIRECT, INDIRECT,
++ * INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT
++ * NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
++ * DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
++ * THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
++ * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF
++ * THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
++ */
++
++#ifndef WPEToplevelPeOS_h
++#define WPEToplevelPeOS_h
++
++#if !defined(__WPE_PEOS_H_INSIDE__) && !defined(BUILDING_WEBKIT)
++#error "Only <wpe/peos/wpe-peos.h> can be included directly."
++#endif
++
++#include <glib-object.h>
++#include <wpe/wpe-platform.h>
++
++G_BEGIN_DECLS
++
++#define WPE_TYPE_TOPLEVEL_PEOS (wpe_toplevel_peos_get_type())
++WPE_API G_DECLARE_FINAL_TYPE (WPEToplevelPeOS, wpe_toplevel_peos, WPE, TOPLEVEL_PEOS, WPEToplevel)
++
++G_END_DECLS
++
++#endif /* WPEToplevelPeOS_h */
+diff --git a/Source/WebKit/WPEPlatform/wpe/peos/WPEViewPeOS.cpp b/Source/WebKit/WPEPlatform/wpe/peos/WPEViewPeOS.cpp
+new file mode 100755
+index 00000000..fa347b54
+--- /dev/null
++++ b/Source/WebKit/WPEPlatform/wpe/peos/WPEViewPeOS.cpp
+@@ -0,0 +1,198 @@
++/*
++ * Copyright (C) 2026 PeOS
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions
++ * are met:
++ * 1. Redistributions of source code must retain the above copyright
++ *    notice, this list of conditions and the following disclaimer.
++ * 2. Redistributions in binary form must reproduce the above copyright
++ *    notice, this list of conditions and the following disclaimer in the
++ *    documentation and/or other materials provided with the distribution.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE AUTHORS ``AS IS'' AND ANY EXPRESS OR
++ * IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES
++ * OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED.
++ * IN NO EVENT SHALL THE AUTHORS BE LIABLE FOR ANY DIRECT, INDIRECT,
++ * INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT
++ * NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
++ * DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
++ * THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
++ * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF
++ * THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
++ */
++
++// PeOS's view: the page's frames, drawn by the WebProcess on the CPU into
++// shared memory (WPEBufferSHM, ARGB8888), copied into the window's pixels
++// (XRGB8888: the same bytes), only where they changed. Starlight shows
++// them; the frame is said rendered at most 60 times a second.
++
++#include "config.h"
++#include "WPEViewPeOS.h"
++
++#include "WPEPeOSPrivate.h"
++#include <cstring>
++#include <wtf/glib/GRefPtr.h>
++#include <wtf/glib/RunLoopSourcePriority.h>
++#include <wtf/glib/WTFGType.h>
++
++struct _WPEViewPeOSPrivate {
++    GRefPtr<WPEBuffer> pendingBuffer;
++    GRefPtr<WPEBuffer> committedBuffer;
++    GRefPtr<GSource> frameSource;
++    gint64 lastFrameTime;
++};
++WEBKIT_DEFINE_FINAL_TYPE(WPEViewPeOS, wpe_view_peos, WPE_TYPE_VIEW, WPEView)
++
++static GSourceFuncs frameSourceFuncs = {
++    nullptr, // prepare
++    nullptr, // check
++    // dispatch
++    [](GSource* source, GSourceFunc callback, gpointer userData) -> gboolean
++    {
++        if (g_source_get_ready_time(source) == -1)
++            return G_SOURCE_CONTINUE;
++        g_source_set_ready_time(source, -1);
++        return callback(userData);
++    },
++    nullptr, // finalize
++    nullptr, // closure_callback
++    nullptr, // closure_marshall
++};
++
++static WPEDisplayPeOS* displayOf(WPEView* view)
++{
++    return WPE_DISPLAY_PEOS(wpe_view_get_display(view));
++}
++
++// The parts of the buffer in rects (all of it when none) into the window.
++static void copyBuffer(WPEView* view, WPEBuffer* buffer, const WPERectangle* rects, guint nRects)
++{
++    if (!WPE_IS_BUFFER_SHM(buffer))
++        return;
++    auto* display = displayOf(view);
++    uint32_t width = 0, height = 0, pitch = 0;
++    uint32_t* pixels = wpeDisplayPeOSPixels(display, &width, &height, &pitch);
++    if (!pixels)
++        return;
++    auto* shm = WPE_BUFFER_SHM(buffer);
++    GBytes* bytes = wpe_buffer_shm_get_data(shm);
++    gsize size = 0;
++    const auto* data = static_cast<const uint8_t*>(g_bytes_get_data(bytes, &size));
++    guint stride = wpe_buffer_shm_get_stride(shm);
++    int bufferWidth = wpe_buffer_get_width(buffer), bufferHeight = wpe_buffer_get_height(buffer);
++    int maxWidth = std::min<int>(bufferWidth, width), maxHeight = std::min<int>(bufferHeight, height);
++    WPERectangle whole = { 0, 0, maxWidth, maxHeight };
++    if (!nRects) {
++        rects = &whole;
++        nRects = 1;
++    }
++    auto* out = reinterpret_cast<uint8_t*>(pixels);
++    for (guint i = 0; i < nRects; i++) {
++        int x0 = std::max(rects[i].x, 0), y0 = std::max(rects[i].y, 0);
++        int x1 = std::min(rects[i].x + rects[i].width, maxWidth), y1 = std::min(rects[i].y + rects[i].height, maxHeight);
++        if (x1 <= x0 || y1 <= y0)
++            continue;
++        for (int y = y0; y < y1; y++) {
++            gsize from = static_cast<gsize>(y) * stride + static_cast<gsize>(x0) * 4;
++            if (from + static_cast<gsize>(x1 - x0) * 4 > size)
++                break;
++            memcpy(out + static_cast<gsize>(y) * pitch + static_cast<gsize>(x0) * 4, data + from, static_cast<gsize>(x1 - x0) * 4);
++        }
++        wpeDisplayPeOSDamage(display, x0, y0, x1 - x0, y1 - y0);
++    }
++}
++
++void wpeViewPeOSRedraw(WPEViewPeOS* view)
++{
++    auto* priv = view->priv;
++    WPEBuffer* buffer = priv->pendingBuffer ? priv->pendingBuffer.get() : priv->committedBuffer.get();
++    if (buffer)
++        copyBuffer(WPE_VIEW(view), buffer, nullptr, 0);
++}
++
++static void wpeViewPeOSConstructed(GObject* object)
++{
++    G_OBJECT_CLASS(wpe_view_peos_parent_class)->constructed(object);
++
++    auto* view = WPE_VIEW(object);
++    g_signal_connect(view, "notify::toplevel", G_CALLBACK(+[](WPEView* view, GParamSpec*, gpointer) {
++        auto* toplevel = wpe_view_get_toplevel(view);
++        if (!toplevel) {
++            wpeDisplayPeOSSetView(displayOf(view), nullptr);
++            wpe_view_focus_out(view);
++            wpe_view_unmap(view);
++            return;
++        }
++        wpeDisplayPeOSSetView(displayOf(view), view);
++        wpe_view_map(view);
++        wpe_view_focus_in(view);
++    }), nullptr);
++
++    auto* priv = WPE_VIEW_PEOS(view)->priv;
++    priv->frameSource = adoptGRef(g_source_new(&frameSourceFuncs, sizeof(GSource)));
++    g_source_set_priority(priv->frameSource.get(), RunLoopSourcePriority::RunLoopTimer);
++    g_source_set_name(priv->frameSource.get(), "WPE PeOS frame timer");
++    g_source_set_callback(priv->frameSource.get(), [](gpointer userData) -> gboolean {
++        auto* view = WPE_VIEW(userData);
++        auto* priv = WPE_VIEW_PEOS(view)->priv;
++        if (priv->committedBuffer)
++            wpe_view_buffer_released(view, priv->committedBuffer.get());
++        priv->committedBuffer = WTF::move(priv->pendingBuffer);
++        wpe_view_buffer_rendered(view, priv->committedBuffer.get());
++        return G_SOURCE_CONTINUE;
++    }, object, nullptr);
++    g_source_attach(priv->frameSource.get(), g_main_context_get_thread_default());
++    g_source_set_ready_time(priv->frameSource.get(), -1);
++}
++
++static void wpeViewPeOSDispose(GObject* object)
++{
++    auto* priv = WPE_VIEW_PEOS(object)->priv;
++    if (priv->frameSource) {
++        g_source_destroy(priv->frameSource.get());
++        priv->frameSource = nullptr;
++    }
++    G_OBJECT_CLASS(wpe_view_peos_parent_class)->dispose(object);
++}
++
++static gboolean wpeViewPeOSRenderBuffer(WPEView* view, WPEBuffer* buffer, const WPERectangle* damageRects, guint nDamageRects, GError** error)
++{
++    if (!WPE_IS_BUFFER_SHM(buffer)) {
++        g_set_error_literal(error, WPE_VIEW_ERROR, WPE_VIEW_ERROR_RENDER_FAILED, "PeOS's window takes pixels in shared memory only");
++        return FALSE;
++    }
++    copyBuffer(view, buffer, damageRects, nDamageRects);
++
++    auto* priv = WPE_VIEW_PEOS(view)->priv;
++    priv->pendingBuffer = buffer;
++    auto now = g_get_monotonic_time();
++    if (!priv->lastFrameTime)
++        priv->lastFrameTime = now;
++    auto next = priv->lastFrameTime + (G_USEC_PER_SEC / 60);
++    priv->lastFrameTime = now;
++    g_source_set_ready_time(priv->frameSource.get(), next <= now ? 0 : next);
++    return TRUE;
++}
++
++static void wpeViewPeOSSetCursorFromName(WPEView* view, const char* name)
++{
++    wpeDisplayPeOSSetCursor(displayOf(view), name);
++}
++
++static gboolean wpeViewPeOSCanBeMapped(WPEView*)
++{
++    return TRUE;
++}
++
++static void wpe_view_peos_class_init(WPEViewPeOSClass* viewPeOSClass)
++{
++    GObjectClass* objectClass = G_OBJECT_CLASS(viewPeOSClass);
++    objectClass->constructed = wpeViewPeOSConstructed;
++    objectClass->dispose = wpeViewPeOSDispose;
++
++    WPEViewClass* viewClass = WPE_VIEW_CLASS(viewPeOSClass);
++    viewClass->render_buffer = wpeViewPeOSRenderBuffer;
++    viewClass->set_cursor_from_name = wpeViewPeOSSetCursorFromName;
++    viewClass->can_be_mapped = wpeViewPeOSCanBeMapped;
++}
+diff --git a/Source/WebKit/WPEPlatform/wpe/peos/WPEViewPeOS.h b/Source/WebKit/WPEPlatform/wpe/peos/WPEViewPeOS.h
+new file mode 100755
+index 00000000..3cc0bcd2
+--- /dev/null
++++ b/Source/WebKit/WPEPlatform/wpe/peos/WPEViewPeOS.h
+@@ -0,0 +1,42 @@
++/*
++ * Copyright (C) 2026 PeOS
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions
++ * are met:
++ * 1. Redistributions of source code must retain the above copyright
++ *    notice, this list of conditions and the following disclaimer.
++ * 2. Redistributions in binary form must reproduce the above copyright
++ *    notice, this list of conditions and the following disclaimer in the
++ *    documentation and/or other materials provided with the distribution.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE AUTHORS ``AS IS'' AND ANY EXPRESS OR
++ * IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES
++ * OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED.
++ * IN NO EVENT SHALL THE AUTHORS BE LIABLE FOR ANY DIRECT, INDIRECT,
++ * INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT
++ * NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
++ * DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
++ * THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
++ * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF
++ * THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
++ */
++
++#ifndef WPEViewPeOS_h
++#define WPEViewPeOS_h
++
++#if !defined(__WPE_PEOS_H_INSIDE__) && !defined(BUILDING_WEBKIT)
++#error "Only <wpe/peos/wpe-peos.h> can be included directly."
++#endif
++
++#include <glib-object.h>
++#include <wpe/wpe-platform.h>
++
++G_BEGIN_DECLS
++
++#define WPE_TYPE_VIEW_PEOS (wpe_view_peos_get_type())
++WPE_API G_DECLARE_FINAL_TYPE (WPEViewPeOS, wpe_view_peos, WPE, VIEW_PEOS, WPEView)
++
++G_END_DECLS
++
++#endif /* WPEViewPeOS_h */
+diff --git a/Source/WebKit/WPEPlatform/wpe/peos/wpe-peos.h b/Source/WebKit/WPEPlatform/wpe/peos/wpe-peos.h
+new file mode 100755
+index 00000000..77469380
+--- /dev/null
++++ b/Source/WebKit/WPEPlatform/wpe/peos/wpe-peos.h
+@@ -0,0 +1,36 @@
++/*
++ * Copyright (C) 2026 PeOS
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions
++ * are met:
++ * 1. Redistributions of source code must retain the above copyright
++ *    notice, this list of conditions and the following disclaimer.
++ * 2. Redistributions in binary form must reproduce the above copyright
++ *    notice, this list of conditions and the following disclaimer in the
++ *    documentation and/or other materials provided with the distribution.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE AUTHORS ``AS IS'' AND ANY EXPRESS OR
++ * IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES
++ * OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED.
++ * IN NO EVENT SHALL THE AUTHORS BE LIABLE FOR ANY DIRECT, INDIRECT,
++ * INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT
++ * NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
++ * DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
++ * THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
++ * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF
++ * THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
++ */
++
++#ifndef __WPE_PEOS_H__
++#define __WPE_PEOS_H__
++
++#define __WPE_PEOS_H_INSIDE__
++
++#include <wpe/peos/WPEDisplayPeOS.h>
++#include <wpe/peos/WPEToplevelPeOS.h>
++#include <wpe/peos/WPEViewPeOS.h>
++
++#undef __WPE_PEOS_H_INSIDE__
++
++#endif /* __WPE_PEOS_H__ */
+diff --git a/Source/WebKit/WebProcess/glib/WebProcessGLib.cpp b/Source/WebKit/WebProcess/glib/WebProcessGLib.cpp
+index 85bc7f23..ed6ca46f 100644
+--- a/Source/WebKit/WebProcess/glib/WebProcessGLib.cpp
++++ b/Source/WebKit/WebProcess/glib/WebProcessGLib.cpp
+@@ -149,6 +149,12 @@ void WebProcess::initializePlatformDisplayIfNeeded() const
+     if (PlatformDisplay::sharedDisplayIfExists())
+         return;
+ 
++#if OS(PEOS)
++    // No EGL on PeOS yet (phase 7): libepoxy would stop the process looking
++    // for libEGL.so. Pages are drawn on the CPU with no display.
++    return;
++#endif
++
+ #if USE(GBM)
+     if (m_rendererBufferTransportMode.contains(RendererBufferTransportMode::Hardware)) {
+         bool disabled = false;
 diff --git a/Source/bmalloc/bmalloc/BPlatform.h b/Source/bmalloc/bmalloc/BPlatform.h
 index b5612278..b85d5ca0 100644
 --- a/Source/bmalloc/bmalloc/BPlatform.h
@@ -840,3 +2417,51 @@ index fb8709a6..838358ab 100644
  #include <execinfo.h>
  #else
  size_t backtrace(void** buffer, size_t size)
+diff --git a/Source/cmake/OptionsWPE.cmake b/Source/cmake/OptionsWPE.cmake
+index 09467449..65428eb5 100644
+--- a/Source/cmake/OptionsWPE.cmake
++++ b/Source/cmake/OptionsWPE.cmake
+@@ -105,6 +105,7 @@ WEBKIT_OPTION_DEFINE(ENABLE_JOURNALD_LOG "Whether to enable journald logging" PU
+ WEBKIT_OPTION_DEFINE(ENABLE_WPE_PLATFORM "Whether to enable the WPEPlatform library" PUBLIC ON)
+ WEBKIT_OPTION_DEFINE(ENABLE_WPE_PLATFORM_DRM "Whether to enable support for DRM platform" PUBLIC ON)
+ WEBKIT_OPTION_DEFINE(ENABLE_WPE_PLATFORM_HEADLESS "Whether to enable support for headless platform" PUBLIC ON)
++WEBKIT_OPTION_DEFINE(ENABLE_WPE_PLATFORM_PEOS "Whether to enable support for PeOS (Starlight windows)" PUBLIC OFF)
+ WEBKIT_OPTION_DEFINE(ENABLE_WPE_PLATFORM_WAYLAND "Whether to enable support for Wayland platform" PUBLIC ON)
+ WEBKIT_OPTION_DEFINE(ENABLE_WPE_LEGACY_API "Whether to enable the WPE legacy API (libwpe)" PUBLIC ON)
+ WEBKIT_OPTION_DEFINE(ENABLE_WPE_QT_API "Whether to enable support for the Qt/QML plugin" PUBLIC ${ENABLE_DEVELOPER_MODE})
+@@ -203,6 +204,18 @@ set(bmalloc_LIBRARY_TYPE OBJECT)
+ set(WTF_LIBRARY_TYPE OBJECT)
+ set(JavaScriptCore_LIBRARY_TYPE OBJECT)
+ set(WebCore_LIBRARY_TYPE OBJECT)
++if (CMAKE_SYSTEM_NAME STREQUAL "PeOS")
++    # PeOS has no shared libraries: the programs link WebKit whole. The
++    # parts are static libraries of their own too (as OBJECT libraries their
++    # objects would end up in no archive: WebKit's shared library takes
++    # them on Linux).
++    set(WebKit_LIBRARY_TYPE STATIC)
++    set(bmalloc_LIBRARY_TYPE STATIC)
++    set(WTF_LIBRARY_TYPE STATIC)
++    set(JavaScriptCore_LIBRARY_TYPE STATIC)
++    set(WebCore_LIBRARY_TYPE STATIC)
++    set(CMAKE_POSITION_INDEPENDENT_CODE False)
++endif ()
+ 
+ # These are shared variables, but we special case their definition so that we can use the
+ # CMAKE_INSTALL_* variables that are populated by the GNUInstallDirs macro.
+diff --git a/Source/cmake/WebKitCompilerFlags.cmake b/Source/cmake/WebKitCompilerFlags.cmake
+index 0793c789..28132cd5 100644
+--- a/Source/cmake/WebKitCompilerFlags.cmake
++++ b/Source/cmake/WebKitCompilerFlags.cmake
+@@ -187,7 +187,11 @@ if (COMPILER_IS_GCC_OR_CLANG)
+     endif ()
+ 
+     WEBKIT_PREPEND_GLOBAL_COMPILER_FLAGS(-gsimple-template-names)
+-    WEBKIT_PREPEND_GLOBAL_COMPILER_FLAGS("-mllvm -dwarf-linkage-names=Abstract")
++    # clang only: with GCC its check, cached with a space in its name and no
++    # quotes, made CMake's cache unreadable at the next configure
++    if (COMPILER_IS_CLANG)
++        WEBKIT_PREPEND_GLOBAL_COMPILER_FLAGS("-mllvm -dwarf-linkage-names=Abstract")
++    endif ()
+ 
+     # FIXME: Remove once the strict-aliasing violations exposed by 315506@main are fixed.
+     # Enabling strict aliasing (the compiler default at -O2) miscompiles type-punning code

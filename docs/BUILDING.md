@@ -52,7 +52,19 @@ compile: `build.sh` runs one job per 2 GB of RAM (`JOBS` to choose).
 After changing WebKit's sources in the tree, `./build.sh save` writes them
 back into `patches/0001-peos.patch`.
 
-## 3. Trying it
+## 3. WebKit
+
+```
+./build.sh webkit    # WebKit whole (PORT=WPE), static: hours the first time
+./build.sh wpecheck  # the test app, linked as the WebProcess is; into build/webkit
+```
+
+Under WSL the toolchain, the sysroot and the packages are copied into
+`~/.cache/peos-webkit/mirror` first: compiling from `/mnt/...` is many
+times slower. The host also needs GLib's tools (`glib-compile-resources`,
+`glib-mkenums`: Ubuntu's `libglib2.0-dev-bin`).
+
+## 4. Trying it
 
 In PeOS's folder, each in QEMU (KVM where there is one):
 
@@ -62,4 +74,5 @@ make test-jsc262    # test262 (python3 tools/test262.py --fetch first)
 ./build.sh jstests  # JavaScriptCore's stress tests, from WebKit's tag
 make test-jstests   # ...each in its own jsc
 make bench-jsc      # the same script as Pegasus's engine, timed
+make test-wpe       # WebKit in a Starlight window: pages, HTTPS, input
 ```
