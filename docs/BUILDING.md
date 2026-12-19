@@ -1,0 +1,65 @@
+# Building WebKit for PeOS
+
+The port builds against **PeOS's tree** (private): its cross toolchain
+(`x86_64-peos-gcc`), its C library and the libraries WebKit needs, built as
+PeOS packages (ICU, GLib, libsoup, HarfBuzz, libxml2...).
+
+**PeOS's own repository is private, and stays private.** What is public:
+PeOS's C library and its headers, in the
+[Starlight App Kit](https://github.com/teddi201252/starlight-app-kit)
+(`sdk/`); the toolchain's recipe (in
+[peos-d2d](https://github.com/teddi201252/peos-d2d), `toolchain/`); and the
+recipes of the libraries, in
+[peos-packages](https://github.com/teddi201252/peos-packages). Until the
+ported libraries come with the kit ("the ports' SDK"), the build below needs
+PeOS's private tree, and this repository is to read. With PeOS's tree:
+
+## 1. PeOS and the libraries
+
+```
+cd peos
+make                                        # the toolchain, the kernel and the system
+# WebKit's libraries, as packages (tools/atlas/build_package.sh): icu, glib,
+# libsoup, harfbuzz, fontconfig, libxml2, libxslt, libpng, libjpeg-turbo,
+# libwebp, ...
+```
+
+Inside PeOS this port is `userland/ports/webkit`. This repository has the
+same files at its top: next to a PeOS checkout (`../peos`), or with
+`PEOS_DIR`:
+
+```
+PEOS_DIR=/path/to/peos ./build.sh jsc
+```
+
+Build on Linux (WSL works). CMake, Ninja, Ruby, Perl, Python 3, gperf and
+`unifdef` are needed on the host.
+
+## 2. JavaScriptCore
+
+```
+./build.sh fetch     # the WPE 2.54.5 release, checked, unpacked under git (tag upstream)
+./build.sh patch     # the tree back to upstream, then patches/*.patch on it
+./build.sh jsc       # JavaScriptCore alone, with every JIT: build/webkit/jsc
+JSC_JIT=0 ./build.sh jsc   # the interpreter (LLInt) only
+```
+
+The release and the build go to `~/.cache/peos-webkit` (`PEOS_WEBKIT_DIR`
+to choose another folder): about 550 MB of sources, a few GB of build. The
+first build takes about an hour. A JavaScriptCore source can take 2 GB to
+compile: `build.sh` runs one job per 2 GB of RAM (`JOBS` to choose).
+
+After changing WebKit's sources in the tree, `./build.sh save` writes them
+back into `patches/0001-peos.patch`.
+
+## 3. Trying it
+
+In PeOS's folder, each in QEMU (KVM where there is one):
+
+```
+make test-jsc       # a set of checks, the DFG, the FTL, WebAssembly
+make test-jsc262    # test262 (python3 tools/test262.py --fetch first)
+./build.sh jstests  # JavaScriptCore's stress tests, from WebKit's tag
+make test-jstests   # ...each in its own jsc
+make bench-jsc      # the same script as Pegasus's engine, timed
+```

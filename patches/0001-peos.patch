@@ -1,0 +1,842 @@
+diff --git a/Source/JavaScriptCore/jit/ExecutableAllocator.cpp b/Source/JavaScriptCore/jit/ExecutableAllocator.cpp
+index c9e3589b..f481b4bb 100644
+--- a/Source/JavaScriptCore/jit/ExecutableAllocator.cpp
++++ b/Source/JavaScriptCore/jit/ExecutableAllocator.cpp
+@@ -430,6 +430,10 @@ static ALWAYS_INLINE JITReservation initializeJITPageReservation()
+ #endif
+ 
+         void* reservationEnd = static_cast<uint8_t*>(reservation.base) + reservation.size;
++#if OS(PEOS)
++        g_jscConfig.peosJITWritableDelta = OSAllocator::peosExecutableWritableDelta();
++        RELEASE_ASSERT(g_jscConfig.peosJITWritableDelta);
++#endif
+         g_jscConfig.startExecutableMemory = reservation.base;
+         g_jscConfig.endExecutableMemory = reservationEnd;
+ 
+@@ -1407,6 +1411,11 @@ void ExecutableAllocator::finishWriting(const void* start, size_t sizeInBytes) {
+ 
+ void* performJITMemcpyWithMProtect(void *dst, const void *src, size_t n)
+ {
++#if OS(PEOS)
++    // the same bytes through the writable view (W^X: nothing to flip)
++    memcpyAtomicIfPossible(static_cast<uint8_t*>(dst) + g_jscConfig.peosJITWritableDelta, src, n);
++    return dst;
++#endif
+     g_jscConfig.fixedVMPoolExecutableAllocator->startWriting(dst, n);
+     memcpyAtomicIfPossible(dst, src, n);
+     g_jscConfig.fixedVMPoolExecutableAllocator->finishWriting(dst, n);
+diff --git a/Source/JavaScriptCore/runtime/JSCBytecodeCacheVersion.cpp b/Source/JavaScriptCore/runtime/JSCBytecodeCacheVersion.cpp
+index 26e825ac..31902513 100644
+--- a/Source/JavaScriptCore/runtime/JSCBytecodeCacheVersion.cpp
++++ b/Source/JavaScriptCore/runtime/JSCBytecodeCacheVersion.cpp
+@@ -39,7 +39,7 @@
+ #include <wtf/spi/darwin/dyldSPI.h>
+ #elif OS(QNX)
+ #include <sys/link.h>
+-#else
++#elif !OS(PEOS)
+ #include <link.h>
+ #endif
+ #endif
+@@ -68,7 +68,7 @@ uint32_t computeJSCBytecodeCacheVersion()
+         }
+         cacheVersion.construct(0);
+         dataLogLnIf(JSCBytecodeCacheVersionInternal::verbose, "Failed to get UUID for JavaScriptCore framework");
+-#elif OS(UNIX) && !PLATFORM(PLAYSTATION) && !OS(HAIKU) && !OS(QNX)
++#elif OS(UNIX) && !PLATFORM(PLAYSTATION) && !OS(HAIKU) && !OS(QNX) && !OS(PEOS)
+         auto result = ([&] -> std::optional<uint32_t> {
+             Dl_info info { };
+             if (!dladdr(jsFunctionAddr, &info))
+diff --git a/Source/JavaScriptCore/runtime/JSCConfig.h b/Source/JavaScriptCore/runtime/JSCConfig.h
+index 10a1baed..fd2f749c 100644
+--- a/Source/JavaScriptCore/runtime/JSCConfig.h
++++ b/Source/JavaScriptCore/runtime/JSCConfig.h
+@@ -100,6 +100,9 @@ struct Config {
+ #if ENABLE(SEPARATED_WX_HEAP)
+     JITWriteSeparateHeapsFunction jitWriteSeparateHeaps;
+ #endif
++#if OS(PEOS)
++    intptr_t peosJITWritableDelta; // where JIT code is written: its RX address plus this (OSAllocator)
++#endif
+ 
+     OptionsStorage options;
+ 
+diff --git a/Source/JavaScriptCore/runtime/MachineContext.h b/Source/JavaScriptCore/runtime/MachineContext.h
+index 2ac8b24f..b0947e7e 100644
+--- a/Source/JavaScriptCore/runtime/MachineContext.h
++++ b/Source/JavaScriptCore/runtime/MachineContext.h
+@@ -189,7 +189,7 @@ static inline void*& stackPointerImpl(mcontext_t& machineContext)
+ #error Unknown Architecture
+ #endif
+ 
+-#elif OS(FUCHSIA) || OS(LINUX) || OS(HURD)
++#elif OS(FUCHSIA) || OS(LINUX) || OS(HURD) || OS(PEOS)
+ 
+ #if CPU(X86_64)
+     return reinterpret_cast<void*&>((uintptr_t&) machineContext.gregs[REG_RSP]);
+@@ -308,7 +308,7 @@ static inline void*& framePointerImpl(mcontext_t& machineContext)
+ #error Unknown Architecture
+ #endif
+ 
+-#elif OS(FUCHSIA) || OS(LINUX) || OS(HURD)
++#elif OS(FUCHSIA) || OS(LINUX) || OS(HURD) || OS(PEOS)
+ 
+ // The following sequence depends on glibc's sys/ucontext.h.
+ #if CPU(X86_64)
+@@ -468,7 +468,7 @@ static inline void*& instructionPointerImpl(mcontext_t& machineContext)
+ #error Unknown Architecture
+ #endif
+ 
+-#elif OS(FUCHSIA) || OS(LINUX) || OS(HURD)
++#elif OS(FUCHSIA) || OS(LINUX) || OS(HURD) || OS(PEOS)
+ 
+ // The following sequence depends on glibc's sys/ucontext.h.
+ #if CPU(X86_64)
+@@ -644,7 +644,7 @@ inline void*& argumentPointer<1>(mcontext_t& machineContext)
+ #error Unknown Architecture
+ #endif
+ 
+-#elif OS(FUCHSIA) || OS(LINUX) || OS(HURD)
++#elif OS(FUCHSIA) || OS(LINUX) || OS(HURD) || OS(PEOS)
+ 
+ // The following sequence depends on glibc's sys/ucontext.h.
+ #if CPU(X86_64)
+@@ -701,7 +701,7 @@ inline void* wasmInstancePointer(const mcontext_t& machineContext)
+ #error Unknown Architecture
+ #endif
+ 
+-#elif OS(FUCHSIA) || OS(LINUX) || OS(HURD)
++#elif OS(FUCHSIA) || OS(LINUX) || OS(HURD) || OS(PEOS)
+ 
+ // The following sequence depends on glibc's sys/ucontext.h.
+ #if CPU(X86_64)
+@@ -821,7 +821,7 @@ inline void*& llintInstructionPointer(mcontext_t& machineContext)
+ #error Unknown Architecture
+ #endif
+ 
+-#elif OS(FUCHSIA) || OS(LINUX) || OS(HURD)
++#elif OS(FUCHSIA) || OS(LINUX) || OS(HURD) || OS(PEOS)
+ 
+ // The following sequence depends on glibc's sys/ucontext.h.
+ #if CPU(X86_64)
+diff --git a/Source/JavaScriptCore/runtime/Options.cpp b/Source/JavaScriptCore/runtime/Options.cpp
+index 683bc60a..8b9eb9af 100644
+--- a/Source/JavaScriptCore/runtime/Options.cpp
++++ b/Source/JavaScriptCore/runtime/Options.cpp
+@@ -559,7 +559,7 @@ static void scaleJITPolicy()
+     scaleOption(Options::thresholdForOMGOptimizeSoon(), 1);
+ }
+ 
+-#if OS(DARWIN)
++#if OS(DARWIN) || OS(PEOS)
+ static void disableAllSignalHandlerBasedOptions();
+ #endif
+ 
+@@ -569,6 +569,10 @@ static void overrideDefaults()
+     if (Options::machExceptionHandlerSandboxPolicy == Options::SandboxPolicy::Block)
+         disableAllSignalHandlerBasedOptions();
+ #endif
++#if OS(PEOS)
++    // no signals on PeOS: polling traps, bounds checks in WebAssembly
++    disableAllSignalHandlerBasedOptions();
++#endif
+ 
+ #if !PLATFORM(IOS_FAMILY)
+     if (WTF::numberOfProcessorCores() < 4)
+@@ -756,7 +760,7 @@ static inline void NODELETE disableAllJITOptions()
+     Options::needDisassemblySupport() = false;
+ }
+ 
+-#if OS(DARWIN)
++#if OS(DARWIN) || OS(PEOS)
+ static void NODELETE disableAllSignalHandlerBasedOptions()
+ {
+     Options::usePollingTraps() = true;
+diff --git a/Source/WTF/wtf/AvailableMemory.cpp b/Source/WTF/wtf/AvailableMemory.cpp
+index 95ea4ab0..0dcc48b2 100644
+--- a/Source/WTF/wtf/AvailableMemory.cpp
++++ b/Source/WTF/wtf/AvailableMemory.cpp
+@@ -56,6 +56,10 @@
+ #include <windows.h>
+ #endif
+ 
++#if OS(PEOS)
++#include <peos/peos.h>
++#endif
++
+ namespace WTF {
+ 
+ static constexpr size_t availableMemoryGuess = 512 * MB;
+@@ -182,7 +186,7 @@ size_t availableMemory()
+     return availableMemory;
+ }
+ 
+-#if PLATFORM(IOS_FAMILY) || OS(LINUX) || OS(FREEBSD)
++#if PLATFORM(IOS_FAMILY) || OS(LINUX) || OS(FREEBSD) || OS(PEOS)
+ MemoryStatus memoryStatus()
+ {
+ #if PLATFORM(IOS_FAMILY)
+@@ -195,6 +199,10 @@ MemoryStatus memoryStatus()
+ #elif OS(LINUX)
+     auto& memory = LinuxMemory::singleton();
+     size_t memoryFootprint = memory.footprint();
++#elif OS(PEOS)
++    // the RAM its address space maps (peos_proc_memory)
++    int64_t bytes = peos_proc_memory(peos_getpid());
++    size_t memoryFootprint = bytes > 0 ? static_cast<size_t>(bytes) : 0;
+ #elif OS(FREEBSD)
+     struct kinfo_proc info;
+     size_t infolen = sizeof(info);
+diff --git a/Source/WTF/wtf/AvailableMemory.h b/Source/WTF/wtf/AvailableMemory.h
+index 3a1b4ad5..27b6a0d1 100644
+--- a/Source/WTF/wtf/AvailableMemory.h
++++ b/Source/WTF/wtf/AvailableMemory.h
+@@ -32,7 +32,7 @@ namespace WTF {
+ 
+ WTF_EXPORT_PRIVATE size_t availableMemory();
+ 
+-#if PLATFORM(IOS_FAMILY) || OS(LINUX) || OS(FREEBSD)
++#if PLATFORM(IOS_FAMILY) || OS(LINUX) || OS(FREEBSD) || OS(PEOS)
+ struct MemoryStatus {
+     MemoryStatus(size_t memoryFootprint, double percentAvailableMemoryInUse)
+         : memoryFootprint(memoryFootprint)
+@@ -55,7 +55,7 @@ inline double percentAvailableMemoryInUse()
+ 
+ inline bool isUnderMemoryPressure()
+ {
+-#if PLATFORM(IOS_FAMILY) || OS(LINUX) || OS(FREEBSD)
++#if PLATFORM(IOS_FAMILY) || OS(LINUX) || OS(FREEBSD) || OS(PEOS)
+     constexpr double memoryPressureThreshold = 0.75;
+     return percentAvailableMemoryInUse() > memoryPressureThreshold;
+ #else
+diff --git a/Source/WTF/wtf/InlineASM.h b/Source/WTF/wtf/InlineASM.h
+index 2937c456..5ffc29fa 100644
+--- a/Source/WTF/wtf/InlineASM.h
++++ b/Source/WTF/wtf/InlineASM.h
+@@ -90,6 +90,7 @@
+     || OS(HURD)                \
+     || OS(NETBSD)              \
+     || OS(QNX)                 \
++    || OS(PEOS)                \
+     || OS(WINDOWS)
+     // GNU as-compatible syntax.
+ #define LOCAL_LABEL_STRING(name) ".L" #name
+diff --git a/Source/WTF/wtf/OSAllocator.h b/Source/WTF/wtf/OSAllocator.h
+index 5c0d80ee..fcfcdbe0 100644
+--- a/Source/WTF/wtf/OSAllocator.h
++++ b/Source/WTF/wtf/OSAllocator.h
+@@ -82,6 +82,11 @@ public:
+ 
+     // Hint to the OS that an address range is not expected to be accessed anytime soon.
+     WTF_EXPORT_PRIVATE static void hintMemoryNotNeededSoon(void*, size_t);
++#if OS(PEOS)
++    // An executable reservation on PeOS is shared memory seen twice: RX where
++    // it was asked, RW at this distance from it (W^X). 0 before one.
++    WTF_EXPORT_PRIVATE static intptr_t peosExecutableWritableDelta();
++#endif
+ 
+     WTF_EXPORT_PRIVATE static void protect(void*, size_t, bool readable, bool writable);
+     WTF_EXPORT_PRIVATE static bool tryProtect(void*, size_t, bool readable, bool writable);
+diff --git a/Source/WTF/wtf/PlatformEnable.h b/Source/WTF/wtf/PlatformEnable.h
+index 08d8ea5a..e7c77cb9 100644
+--- a/Source/WTF/wtf/PlatformEnable.h
++++ b/Source/WTF/wtf/PlatformEnable.h
+@@ -954,10 +954,17 @@
+ #define ENABLE_EXCEPTION_SCOPE_VERIFICATION (ASSERT_ENABLED || ASAN_ENABLED)
+ #endif
+ 
+-#if ENABLE(DFG_JIT) && HAVE(MACHINE_CONTEXT) && (CPU(X86_64) || CPU(ARM64) || CPU(RISCV64))
++#if ENABLE(DFG_JIT) && HAVE(MACHINE_CONTEXT) && (CPU(X86_64) || CPU(ARM64) || CPU(RISCV64)) && !OS(PEOS)
+ #define ENABLE_SIGNAL_BASED_VM_TRAPS 1
+ #endif
+ 
++/* PeOS: no page is writable and executable at once (W^X). Every write into
++   JIT code goes through performJITMemcpy (the MPROTECT_RX_TO_RWX discipline),
++   which on PeOS writes through a second, writable view of the same memory. */
++#if !defined(ENABLE_MPROTECT_RX_TO_RWX) && OS(PEOS) && ENABLE(JIT)
++#define ENABLE_MPROTECT_RX_TO_RWX 1
++#endif
++
+ #if !defined(ENABLE_MPROTECT_RX_TO_RWX)
+ #define ENABLE_MPROTECT_RX_TO_RWX 0
+ #endif
+diff --git a/Source/WTF/wtf/PlatformHave.h b/Source/WTF/wtf/PlatformHave.h
+index 2776e4f9..a936b10e 100644
+--- a/Source/WTF/wtf/PlatformHave.h
++++ b/Source/WTF/wtf/PlatformHave.h
+@@ -237,7 +237,7 @@
+ #define HAVE_MACH_MEMORY_ENTRY 1
+ #endif
+ 
+-#if OS(DARWIN) || OS(FUCHSIA) || ((OS(FREEBSD) || OS(HAIKU) || OS(NETBSD) || OS(OPENBSD) || OS(LINUX) || OS(HURD) || OS(QNX)) && (CPU(X86_64) || CPU(ARM) || CPU(ARM64) || CPU(RISCV64)))
++#if OS(DARWIN) || OS(FUCHSIA) || ((OS(FREEBSD) || OS(HAIKU) || OS(NETBSD) || OS(OPENBSD) || OS(LINUX) || OS(HURD) || OS(QNX)) && (CPU(X86_64) || CPU(ARM) || CPU(ARM64) || CPU(RISCV64))) || (OS(PEOS) && CPU(X86_64))
+ #define HAVE_MACHINE_CONTEXT 1
+ #endif
+ 
+diff --git a/Source/WTF/wtf/PlatformOS.h b/Source/WTF/wtf/PlatformOS.h
+index e3184e90..27aac52e 100644
+--- a/Source/WTF/wtf/PlatformOS.h
++++ b/Source/WTF/wtf/PlatformOS.h
+@@ -122,6 +122,11 @@
+ #define WTF_OS_OPENBSD 1
+ #endif
+ 
++/* OS(PEOS) - PeOS (its C library and libpeos-compat's POSIX layer) */
++#if defined(__peos__)
++#define WTF_OS_PEOS 1
++#endif
++
+ #if defined(__QNX__)
+ #define WTF_OS_QNX 1
+ #endif
+@@ -142,6 +147,7 @@
+     || OS(LINUX)            \
+     || OS(NETBSD)           \
+     || OS(OPENBSD)          \
++    || OS(PEOS)             \
+     || defined(unix)        \
+     || defined(__unix)      \
+     || defined(__unix__)
+diff --git a/Source/WTF/wtf/RandomDevice.cpp b/Source/WTF/wtf/RandomDevice.cpp
+index 95921fd3..a242343b 100644
+--- a/Source/WTF/wtf/RandomDevice.cpp
++++ b/Source/WTF/wtf/RandomDevice.cpp
+@@ -29,7 +29,7 @@
+ 
+ #include <stdlib.h>
+ 
+-#if !OS(DARWIN) && !OS(FUCHSIA) && OS(UNIX)
++#if !OS(DARWIN) && !OS(FUCHSIA) && !OS(PEOS) && OS(UNIX)
+ #include <errno.h>
+ #include <fcntl.h>
+ #include <unistd.h>
+@@ -49,9 +49,13 @@
+ #include <zircon/syscalls.h>
+ #endif
+ 
++#if OS(PEOS)
++#include <peos/peos.h>
++#endif
++
+ namespace WTF {
+ 
+-#if !OS(DARWIN) && !OS(FUCHSIA) && OS(UNIX)
++#if !OS(DARWIN) && !OS(FUCHSIA) && !OS(PEOS) && OS(UNIX)
+ NEVER_INLINE NO_RETURN_DUE_TO_CRASH static void crashUnableToOpenURandom()
+ {
+     CRASH();
+@@ -63,7 +67,7 @@ NEVER_INLINE NO_RETURN_DUE_TO_CRASH static void crashUnableToReadFromURandom()
+ }
+ #endif
+ 
+-#if !OS(DARWIN) && !OS(FUCHSIA) && !OS(WINDOWS)
++#if !OS(DARWIN) && !OS(FUCHSIA) && !OS(WINDOWS) && !OS(PEOS)
+ RandomDevice::RandomDevice()
+ {
+     int ret = 0;
+@@ -76,7 +80,7 @@ RandomDevice::RandomDevice()
+ }
+ #endif
+ 
+-#if !OS(DARWIN) && !OS(FUCHSIA) && !OS(WINDOWS)
++#if !OS(DARWIN) && !OS(FUCHSIA) && !OS(WINDOWS) && !OS(PEOS)
+ RandomDevice::~RandomDevice()
+ {
+     close(m_fd);
+@@ -91,6 +95,9 @@ void RandomDevice::cryptographicallyRandomValues(std::span<uint8_t> buffer)
+     RELEASE_ASSERT(!CCRandomGenerateBytes(buffer.data(), buffer.size()));
+ #elif OS(FUCHSIA)
+     zx_cprng_draw(buffer.data(), buffer.size());
++#elif OS(PEOS)
++    // the kernel's random generator (SYS_RANDOM); PeOS has no /dev/urandom
++    RELEASE_ASSERT(peos_random(buffer.data(), buffer.size()) == static_cast<int64_t>(buffer.size()));
+ #elif OS(UNIX)
+     ssize_t amountRead = 0;
+     while (static_cast<size_t>(amountRead) < buffer.size()) {
+diff --git a/Source/WTF/wtf/RandomDevice.h b/Source/WTF/wtf/RandomDevice.h
+index ce4af347..4ec1ff2f 100644
+--- a/Source/WTF/wtf/RandomDevice.h
++++ b/Source/WTF/wtf/RandomDevice.h
+@@ -36,7 +36,7 @@ class RandomDevice {
+     WTF_MAKE_NONCOPYABLE(RandomDevice);
+     WTF_DEPRECATED_MAKE_FAST_ALLOCATED(RandomDevice);
+ public:
+-#if OS(DARWIN) || OS(FUCHSIA) || OS(WINDOWS)
++#if OS(DARWIN) || OS(FUCHSIA) || OS(WINDOWS) || OS(PEOS)
+     RandomDevice() = default;
+ #else
+     RandomDevice();
+@@ -49,7 +49,7 @@ public:
+     void cryptographicallyRandomValues(std::span<uint8_t> buffer);
+ 
+ private:
+-#if OS(DARWIN) || OS(FUCHSIA) || OS(WINDOWS)
++#if OS(DARWIN) || OS(FUCHSIA) || OS(WINDOWS) || OS(PEOS)
+ #elif OS(UNIX)
+     int m_fd { -1 };
+ #else
+diff --git a/Source/WTF/wtf/Threading.h b/Source/WTF/wtf/Threading.h
+index a376be92..f0c1200a 100644
+--- a/Source/WTF/wtf/Threading.h
++++ b/Source/WTF/wtf/Threading.h
+@@ -404,6 +404,9 @@ protected:
+ #elif USE(PTHREADS)
+ #if OS(LINUX)
+     ThreadIdentifier m_id { 0 };
++#endif
++#if OS(PEOS)
++    pid_t m_platformThread { -1 };   // its id in PeOS (peos_thread_suspend)
+ #endif
+     PlatformRegisters* m_platformRegisters { nullptr };
+     unsigned m_suspendCount { 0 };
+diff --git a/Source/WTF/wtf/posix/OSAllocatorPOSIX.cpp b/Source/WTF/wtf/posix/OSAllocatorPOSIX.cpp
+index ca44751e..18aa7c6a 100644
+--- a/Source/WTF/wtf/posix/OSAllocatorPOSIX.cpp
++++ b/Source/WTF/wtf/posix/OSAllocatorPOSIX.cpp
+@@ -37,6 +37,11 @@
+ #include <wtf/SafeStrerror.h>
+ #include <wtf/text/CString.h>
+ 
++#if OS(PEOS)
++#include <atomic>
++#include <peos/peos.h>
++#endif
++
+ #if ENABLE(JIT_CAGE)
+ #include <WebKitAdditions/JITCageAdditions.h>
+ #else // ENABLE(JIT_CAGE)
+@@ -67,6 +72,44 @@
+ 
+ namespace WTF {
+ 
++#if OS(PEOS)
++// PeOS keeps every page writable or executable, never both. An executable
++// reservation (JavaScriptCore's JIT pool) is shared memory whose pages come
++// at the first touch, seen twice: read and execute where it was asked, read
++// and write elsewhere (peos_shm_view; the jit and shm capabilities).
++// The guard pages around it are a reservation with no access.
++static std::atomic<intptr_t> s_peosExecutableWritableDelta { 0 };
++
++intptr_t OSAllocator::peosExecutableWritableDelta()
++{
++    return s_peosExecutableWritableDelta.load();
++}
++
++static void* peosReserveExecutable(void* address, size_t bytes, size_t guard)
++{
++    uint64_t want = address ? reinterpret_cast<uint64_t>(address) - guard : 0;
++    uint64_t base = peos_mmap(want, bytes + 2 * guard, 0, PEOS_MAP_ANON | PEOS_MAP_PRIVATE);
++    if (!base || base == static_cast<uint64_t>(-1))
++        return nullptr;
++    int64_t fd = peos_shm_create_fd(4096);
++    uint64_t rx = static_cast<uint64_t>(-1), rw = static_cast<uint64_t>(-1);
++    if (fd >= 0 && !peos_shm_resize(fd, bytes)) {
++        rx = peos_shm_view(fd, 0, base + guard, bytes, PEOS_PROT_READ | PEOS_PROT_EXEC, PEOS_MAP_FIXED);
++        rw = peos_shm_view(fd, 0, 0, bytes, PEOS_PROT_READ | PEOS_PROT_WRITE, 0);
++    }
++    if (fd >= 0)
++        peos_fclose(static_cast<uint64_t>(fd));   // the views keep the memory
++    if (rx == static_cast<uint64_t>(-1) || rw == static_cast<uint64_t>(-1)) {
++        if (rw != static_cast<uint64_t>(-1))
++            peos_munmap(rw, bytes);
++        peos_munmap(base, bytes + 2 * guard);
++        return nullptr;
++    }
++    s_peosExecutableWritableDelta.store(static_cast<intptr_t>(rw - rx));
++    return reinterpret_cast<void*>(rx);
++}
++#endif
++
+ void* OSAllocator::tryReserveAndCommit(size_t bytes, Usage usage, void* address, bool writable, bool executable, bool jitCageEnabled, unsigned numGuardPagesToAddOnEachEnd)
+ {
+     return tryReserveAndCommitImpl(bytes, usage, address, writable, executable, jitCageEnabled, numGuardPagesToAddOnEachEnd, /* uncommitted */ false);
+@@ -74,6 +117,10 @@ void* OSAllocator::tryReserveAndCommit(size_t bytes, Usage usage, void* address,
+ 
+ void* OSAllocator::tryReserveAndCommitImpl(size_t bytes, Usage usage, void* address, bool writable, bool executable, bool jitCageEnabled, unsigned numGuardPagesToAddOnEachEnd, bool uncommitted)
+ {
++#if OS(PEOS)
++    if (executable)
++        return peosReserveExecutable(address, bytes, numGuardPagesToAddOnEachEnd * pageSize());
++#endif
+     // All POSIX reservations start out logically committed.
+     int protection = PROT_READ;
+     if (writable)
+@@ -90,10 +137,10 @@ void* OSAllocator::tryReserveAndCommitImpl(size_t bytes, Usage usage, void* addr
+         else
+             flags |= MAP_EXECUTABLE_FOR_JIT;
+     }
+-#elif OS(LINUX) || OS(HAIKU)
++#elif OS(LINUX) || OS(HAIKU) || OS(PEOS)
+     UNUSED_PARAM(jitCageEnabled);
+     if (uncommitted)
+-        flags |= MAP_NORESERVE;
++        flags |= MAP_NORESERVE;   // PeOS: pages at the first touch (libpeos-compat)
+ #else
+     UNUSED_PARAM(jitCageEnabled);
+     UNUSED_PARAM(uncommitted);
+@@ -134,9 +181,13 @@ WTF_ALLOW_UNSAFE_BUFFER_USAGE_END
+ 
+ void* OSAllocator::tryReserveUncommitted(size_t bytes, Usage usage, void* address, bool writable, bool executable, bool jitCageEnabled, unsigned numGuardPagesToAddOnEachEnd)
+ {
+-#if OS(LINUX) || OS(HAIKU)
++#if OS(LINUX) || OS(HAIKU) || OS(PEOS)
+     UNUSED_PARAM(usage);
+     void* result = tryReserveAndCommitImpl(bytes, usage, address, writable, executable, jitCageEnabled, numGuardPagesToAddOnEachEnd, /* uncommitted */ true);
++#if OS(PEOS)
++    if (executable)
++        return result;   // shared memory views: their pages come at the first touch already
++#endif
+     if (result)
+         while (madvise(result, bytes, MADV_DONTNEED) == -1 && errno == EAGAIN) { }
+ #else // not OS(LINUX) || OS(HAIKU)
+@@ -241,7 +292,7 @@ void* OSAllocator::reserveAndCommit(size_t bytes, Usage usage, void* address, bo
+ 
+ void OSAllocator::commit(void* address, size_t bytes, bool writable, bool executable)
+ {
+-#if OS(LINUX) || OS(HAIKU) || OS(QNX)
++#if OS(LINUX) || OS(HAIKU) || OS(QNX) || OS(PEOS)
+     UNUSED_PARAM(writable);
+     UNUSED_PARAM(executable);
+     while (madvise(address, bytes, MADV_WILLNEED) == -1 && errno == EAGAIN) { }
+@@ -260,7 +311,7 @@ void OSAllocator::commit(void* address, size_t bytes, bool writable, bool execut
+ 
+ void OSAllocator::decommit(void* address, size_t bytes)
+ {
+-#if OS(LINUX) || OS(HAIKU)
++#if OS(LINUX) || OS(HAIKU) || OS(PEOS)
+     while (madvise(address, bytes, MADV_DONTNEED) == -1 && errno == EAGAIN) { }
+ #elif HAVE(MADV_FREE_REUSE)
+     while (madvise(address, bytes, MADV_FREE_REUSABLE) == -1 && errno == EAGAIN) { }
+diff --git a/Source/WTF/wtf/posix/ThreadingPOSIX.cpp b/Source/WTF/wtf/posix/ThreadingPOSIX.cpp
+index a64641f8..c599ac30 100644
+--- a/Source/WTF/wtf/posix/ThreadingPOSIX.cpp
++++ b/Source/WTF/wtf/posix/ThreadingPOSIX.cpp
+@@ -95,11 +95,16 @@
+ #define SA_RESTART 0
+ #endif
+ 
++#if OS(PEOS)
++#include <peos/peos.h>
++#include <sys/ucontext.h>
++#endif
++
+ namespace WTF {
+ 
+ Thread::~Thread() = default;
+ 
+-#if !OS(DARWIN)
++#if !OS(DARWIN) && !OS(PEOS)
+ class Semaphore final {
+     WTF_MAKE_NONCOPYABLE(Semaphore);
+     WTF_DEPRECATED_MAKE_FAST_ALLOCATED(Semaphore);
+@@ -190,7 +195,7 @@ void Thread::signalHandlerSuspendResume(int, siginfo_t*, void* ucontext)
+     globalSemaphoreForSuspendResume->post();
+ }
+ 
+-#endif // !OS(DARWIN)
++#endif // !OS(DARWIN) && !OS(PEOS)
+ 
+ void Thread::initializePlatformThreading()
+ {
+@@ -206,7 +211,7 @@ WTF_ALLOW_UNSAFE_BUFFER_USAGE_END
+     }
+     g_wtfConfig.isThreadSuspendResumeSignalConfigured = true;
+ 
+-#if !OS(DARWIN)
++#if !OS(DARWIN) && !OS(PEOS)
+     globalSemaphoreForSuspendResume.construct(0);
+ 
+     // Signal handlers are process global configuration.
+@@ -247,7 +252,7 @@ ThreadIdentifier Thread::currentID()
+ 
+ void Thread::initializeCurrentThreadEvenIfNonWTFCreated()
+ {
+-#if !OS(DARWIN)
++#if !OS(DARWIN) && !OS(PEOS)
+     RELEASE_ASSERT(g_wtfConfig.isThreadSuspendResumeSignalConfigured);
+     sigset_t mask;
+     sigemptyset(&mask);
+@@ -568,8 +573,14 @@ bool Thread::signal(int signalNumber)
+     Locker locker { m_mutex };
+     if (hasExited())
+         return false;
++#if OS(PEOS)
++    // PeOS has no signals
++    UNUSED_PARAM(signalNumber);
++    return false;
++#else
+     int errNo = pthread_kill(m_handle, signalNumber);
+     return !errNo; // A 0 errNo means success.
++#endif
+ }
+ 
+ auto Thread::suspend(const ThreadSuspendLocker&) -> Expected<void, PlatformSuspendError>
+@@ -580,6 +591,12 @@ auto Thread::suspend(const ThreadSuspendLocker&) -> Expected<void, PlatformSuspe
+     if (result != KERN_SUCCESS)
+         return makeUnexpected(result);
+     return { };
++#elif OS(PEOS)
++    // the kernel stops it where its registers are saved (peos_thread_suspend)
++    if (peos_thread_suspend(static_cast<uint64_t>(m_platformThread)))
++        return makeUnexpected(ESRCH);
++    ++m_suspendCount;
++    return { };
+ #else
+     if (!m_suspendCount) {
+         targetThread.store(this);
+@@ -606,6 +623,9 @@ void Thread::resume(const ThreadSuspendLocker&)
+ {
+ #if OS(DARWIN)
+     thread_resume(m_platformThread);
++#elif OS(PEOS)
++    peos_thread_resume(static_cast<uint64_t>(m_platformThread));
++    --m_suspendCount;
+ #else
+     if (m_suspendCount == 1) {
+         // When allowing sigThreadSuspendResume interrupt in the signal handler by sigsuspend and SigThreadSuspendResume is actually issued,
+@@ -669,6 +689,18 @@ size_t Thread::getRegisters(const ThreadSuspendLocker&, PlatformRegisters& regis
+         CRASH_WITH_INFO(result, KERN_SUCCESS);
+     }
+     return metadata.userCount * sizeof(uintptr_t);
++#elif OS(PEOS)
++    ASSERT_WITH_MESSAGE(m_suspendCount, "We can get registers only if the thread is suspended.");
++    peos_thread_regs_t r;
++    RELEASE_ASSERT(!peos_thread_regs(static_cast<uint64_t>(m_platformThread), &r));
++    zeroBytes(registers);
++    auto& g = registers.machineContext.gregs;
++    g[REG_RAX] = r.rax; g[REG_RBX] = r.rbx; g[REG_RCX] = r.rcx; g[REG_RDX] = r.rdx;
++    g[REG_RSI] = r.rsi; g[REG_RDI] = r.rdi; g[REG_RBP] = r.rbp; g[REG_RSP] = r.rsp;
++    g[REG_R8] = r.r8; g[REG_R9] = r.r9; g[REG_R10] = r.r10; g[REG_R11] = r.r11;
++    g[REG_R12] = r.r12; g[REG_R13] = r.r13; g[REG_R14] = r.r14; g[REG_R15] = r.r15;
++    g[REG_RIP] = r.rip; g[REG_EFL] = r.rflags;
++    return sizeof(PlatformRegisters);
+ #else
+     ASSERT_WITH_MESSAGE(m_suspendCount, "We can get registers only if the thread is suspended.");
+     ASSERT(m_platformRegisters);
+@@ -683,6 +715,8 @@ void Thread::establishPlatformSpecificHandle(pthread_t handle)
+     m_handle = handle;
+ #if OS(DARWIN)
+     m_platformThread = pthread_mach_thread_np(handle);
++#elif OS(PEOS)
++    m_platformThread = pthread_gettid_np(handle);
+ #endif
+ }
+ 
+diff --git a/Source/bmalloc/bmalloc/BPlatform.h b/Source/bmalloc/bmalloc/BPlatform.h
+index b5612278..b85d5ca0 100644
+--- a/Source/bmalloc/bmalloc/BPlatform.h
++++ b/Source/bmalloc/bmalloc/BPlatform.h
+@@ -58,10 +58,14 @@
+ #define BOS_DARWIN 1
+ #endif
+ 
+-#if defined(__unix) || defined(__unix__)
++#if defined(__unix) || defined(__unix__) || defined(__peos__)
+ #define BOS_UNIX 1
+ #endif
+ 
++#ifdef __peos__
++#define BOS_PEOS 1
++#endif
++
+ #ifdef __linux__
+ #define BOS_LINUX 1
+ #endif
+@@ -397,7 +401,7 @@
+ 
+ /* BENABLE(LIBPAS) is enabling libpas build. But this does not mean we use libpas for bmalloc replacement. */
+ #if !defined(BENABLE_LIBPAS)
+-#if (!BUSE(MIMALLOC) && !BUSE(SYSTEM_MALLOC)) && BCPU(ADDRESS64) && (BOS(DARWIN) || BOS(WINDOWS) || (BOS(LINUX) && (BCPU(X86_64) || BCPU(ARM64))) || BPLATFORM(PLAYSTATION))
++#if (!BUSE(MIMALLOC) && !BUSE(SYSTEM_MALLOC)) && BCPU(ADDRESS64) && (BOS(DARWIN) || BOS(WINDOWS) || (BOS(LINUX) && (BCPU(X86_64) || BCPU(ARM64))) || (BOS(PEOS) && BCPU(X86_64)) || BPLATFORM(PLAYSTATION))
+ #define BENABLE_LIBPAS 1
+ #ifndef PAS_BMALLOC
+ #define PAS_BMALLOC 1
+diff --git a/Source/bmalloc/libpas/src/libpas/pas_committed_pages_vector.c b/Source/bmalloc/libpas/src/libpas/pas_committed_pages_vector.c
+index f2e5d1ca..8bac4957 100644
+--- a/Source/bmalloc/libpas/src/libpas/pas_committed_pages_vector.c
++++ b/Source/bmalloc/libpas/src/libpas/pas_committed_pages_vector.c
+@@ -32,7 +32,7 @@
+ #include "pas_allocation_config.h"
+ #include "pas_page_malloc.h"
+ 
+-#if PAS_OS(LINUX) || PAS_OS(DARWIN)
++#if PAS_OS(LINUX) || PAS_OS(DARWIN) || PAS_OS(PEOS)
+ #include <sys/mman.h>
+ #endif
+ 
+@@ -59,7 +59,7 @@ void pas_committed_pages_vector_construct(pas_committed_pages_vector* vector,
+         num_pages, "pas_committed_pages_vector/raw_data", pas_object_allocation, allocation_config->arg);
+     vector->size = num_pages;
+ 
+-#if PAS_OS(LINUX)
++#if PAS_OS(LINUX) || PAS_OS(PEOS)
+     PAS_SYSCALL(mincore(object, size, (unsigned char*)vector->raw_data));
+ #elif PAS_OS(WINDOWS)
+     MEMORY_BASIC_INFORMATION mem_info;
+diff --git a/Source/bmalloc/libpas/src/libpas/pas_committed_pages_vector.h b/Source/bmalloc/libpas/src/libpas/pas_committed_pages_vector.h
+index 82c84757..92a47760 100644
+--- a/Source/bmalloc/libpas/src/libpas/pas_committed_pages_vector.h
++++ b/Source/bmalloc/libpas/src/libpas/pas_committed_pages_vector.h
+@@ -55,7 +55,7 @@ static inline bool pas_committed_pages_vector_is_committed(pas_committed_pages_v
+                                                            size_t page_index)
+ {
+     PAS_ASSERT(page_index < vector->size);
+-#if PAS_OS(LINUX) || PAS_OS(WINDOWS)
++#if PAS_OS(LINUX) || PAS_OS(WINDOWS) || PAS_OS(PEOS)
+     return vector->raw_data[page_index];
+ #else
+     return vector->raw_data[page_index] & (MINCORE_REFERENCED |
+diff --git a/Source/bmalloc/libpas/src/libpas/pas_lock.c b/Source/bmalloc/libpas/src/libpas/pas_lock.c
+index 9ac11002..233320ff 100644
+--- a/Source/bmalloc/libpas/src/libpas/pas_lock.c
++++ b/Source/bmalloc/libpas/src/libpas/pas_lock.c
+@@ -33,9 +33,11 @@
+ #include <mach/thread_switch.h>
+ #endif
+ 
+-#if PAS_OS(LINUX) || PAS_OS(WINDOWS) || PAS_OS(FREEBSD)
++#if PAS_OS(LINUX) || PAS_OS(WINDOWS) || PAS_OS(FREEBSD) || PAS_OS(PEOS)
+ 
+-#if PAS_OS(LINUX)
++#if PAS_OS(PEOS)
++#include <peos/thread.h>
++#elif PAS_OS(LINUX)
+ #include <linux/futex.h>
+ #include <sys/syscall.h>
+ #include <unistd.h>
+@@ -45,7 +47,18 @@
+ #include <sys/umtx.h>
+ #endif
+ 
+-#if PAS_OS(LINUX)
++#if PAS_OS(PEOS)
++/* PeOS's word waits (peos/thread.h): the kernel's futex */
++static inline long pas_lock_futex_wait(unsigned* addr, unsigned val)
++{
++    return peos_wait_word((const volatile uint32_t*)addr, val, PEOS_WAIT_FOREVER);
++}
++
++static inline long pas_lock_futex_wake(unsigned* addr)
++{
++    return peos_wake((const volatile uint32_t*)addr, 1);
++}
++#elif PAS_OS(LINUX)
+ static inline long pas_lock_futex_wait(unsigned* addr, unsigned val)
+ {
+     return syscall(SYS_futex, addr, FUTEX_WAIT | FUTEX_PRIVATE_FLAG, val, NULL, NULL, 0);
+@@ -115,6 +128,6 @@ void pas_lock_unlock_slow(pas_lock* lock)
+     pas_lock_futex_wake(&lock->futex);
+ }
+ 
+-#endif /* PAS_OS(LINUX) || PAS_OS(WINDOWS) || PAS_OS(FREEBSD) */
++#endif /* PAS_OS(LINUX) || PAS_OS(WINDOWS) || PAS_OS(FREEBSD) || PAS_OS(PEOS) */
+ 
+ #endif /* LIBPAS_ENABLED */
+diff --git a/Source/bmalloc/libpas/src/libpas/pas_lock.h b/Source/bmalloc/libpas/src/libpas/pas_lock.h
+index 5499c71f..3998b5df 100644
+--- a/Source/bmalloc/libpas/src/libpas/pas_lock.h
++++ b/Source/bmalloc/libpas/src/libpas/pas_lock.h
+@@ -165,7 +165,7 @@ static inline void pas_lock_testing_assert_held(pas_lock* lock)
+ 
+ PAS_END_EXTERN_C;
+ 
+-#elif PAS_OS(LINUX) || PAS_OS(WINDOWS) || PAS_OS(FREEBSD)
++#elif PAS_OS(LINUX) || PAS_OS(WINDOWS) || PAS_OS(FREEBSD) || PAS_OS(PEOS)
+ 
+ PAS_BEGIN_EXTERN_C;
+ 
+diff --git a/Source/bmalloc/libpas/src/libpas/pas_monotonic_time.c b/Source/bmalloc/libpas/src/libpas/pas_monotonic_time.c
+index 147d4250..d8a7bee7 100644
+--- a/Source/bmalloc/libpas/src/libpas/pas_monotonic_time.c
++++ b/Source/bmalloc/libpas/src/libpas/pas_monotonic_time.c
+@@ -36,7 +36,7 @@
+ #include <windows.h>
+ #endif
+ 
+-#if PAS_OS(LINUX) || PAS_PLATFORM(PLAYSTATION)
++#if PAS_OS(LINUX) || PAS_OS(PEOS) || PAS_PLATFORM(PLAYSTATION)
+ #include <time.h>
+ #endif
+ 
+@@ -79,12 +79,16 @@ uint64_t pas_get_current_monotonic_time_nanoseconds(void)
+     return result;
+ }
+ 
+-#elif PAS_OS(LINUX)
++#elif PAS_OS(LINUX) || PAS_OS(PEOS)
+ 
+ uint64_t pas_get_current_monotonic_time_nanoseconds(void)
+ {
+     struct timespec ts;
++#if PAS_OS(PEOS)
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++#else
+     clock_gettime(CLOCK_MONOTONIC_COARSE, &ts);
++#endif
+     return ts.tv_sec * 1.0e9 + ts.tv_nsec;
+ }
+ 
+diff --git a/Source/bmalloc/libpas/src/libpas/pas_page_malloc.c b/Source/bmalloc/libpas/src/libpas/pas_page_malloc.c
+index ac0e48a4..04fb25a5 100644
+--- a/Source/bmalloc/libpas/src/libpas/pas_page_malloc.c
++++ b/Source/bmalloc/libpas/src/libpas/pas_page_malloc.c
+@@ -82,7 +82,10 @@ static bool madv_zero_supported = false;
+ #endif
+ #define PAS_VM_TAG_NAME "WKFastMalloc"
+ 
+-#if PAS_OS(LINUX)
++#if PAS_OS(PEOS)
++/* PeOS: pages at the first touch (libpeos-compat makes it a reservation) */
++#define PAS_NORESERVE MAP_NORESERVE
++#elif PAS_OS(LINUX)
+ #define PAS_NORESERVE MAP_NORESERVE
+ 
+ #ifndef PR_SET_VMA
+@@ -353,7 +356,7 @@ void pas_page_malloc_zero_fill(void* base, size_t size)
+ 
+     PAS_PROFILE(ZERO_FILL_PAGE, base, size, flags, tag);
+     PAS_MTE_HANDLE(ZERO_FILL_PAGE, base, size, flags, tag);
+-#if PAS_OS(LINUX)
++#if PAS_OS(LINUX) || PAS_OS(PEOS)
+     result = madvise(base, size, MADV_DONTNEED);
+     PAS_ASSERT(!result);
+ #else
+@@ -476,6 +479,9 @@ static void decommit_impl(void* ptr, size_t size,
+ #elif PAS_OS(FREEBSD)
+     PAS_ASSERT(!is_symmetric);
+     PAS_SYSCALL(madvise(ptr, size, MADV_FREE));
++#elif PAS_OS(PEOS)
++    PAS_ASSERT(!is_symmetric);
++    PAS_SYSCALL(madvise(ptr, size, MADV_DONTNEED));
+ #elif PAS_OS(LINUX)
+     PAS_ASSERT(!is_symmetric);
+     PAS_SYSCALL(madvise(ptr, size, MADV_DONTNEED));
+diff --git a/Source/bmalloc/libpas/src/libpas/pas_platform.h b/Source/bmalloc/libpas/src/libpas/pas_platform.h
+index cd5da30f..923b77bf 100644
+--- a/Source/bmalloc/libpas/src/libpas/pas_platform.h
++++ b/Source/bmalloc/libpas/src/libpas/pas_platform.h
+@@ -141,6 +141,11 @@
+ #define PAS_OS_LINUX 1
+ #endif
+ 
++#ifdef __peos__
++#define PAS_OS_PEOS 1
++#define PAS_OS_UNIX 1
++#endif
++
+ #if defined(__ANDROID__) || defined(ANDROID)
+ #define PAS_OS_ANDROID 1
+ #endif
+diff --git a/Source/bmalloc/libpas/src/libpas/pas_probabilistic_guard_malloc_allocator.c b/Source/bmalloc/libpas/src/libpas/pas_probabilistic_guard_malloc_allocator.c
+index fb8709a6..838358ab 100644
+--- a/Source/bmalloc/libpas/src/libpas/pas_probabilistic_guard_malloc_allocator.c
++++ b/Source/bmalloc/libpas/src/libpas/pas_probabilistic_guard_malloc_allocator.c
+@@ -43,7 +43,7 @@
+ #endif
+ 
+ /* PlayStation does not currently support the backtrace API. Android API versions < 33 don't, either. Windows does not either. Linux only with GLibc and not uCLibc/Musl. */
+-#if (PAS_OS(ANDROID) && __ANDROID_API__ >= 33) || PAS_OS(DARWIN) || (PAS_OS(LINUX) && defined(__GLIBC__) && !defined(__UCLIBC__))
++#if (PAS_OS(ANDROID) && __ANDROID_API__ >= 33) || PAS_OS(DARWIN) || (PAS_OS(LINUX) && defined(__GLIBC__) && !defined(__UCLIBC__)) || PAS_OS(PEOS)
+ #include <execinfo.h>
+ #else
+ size_t backtrace(void** buffer, size_t size)
