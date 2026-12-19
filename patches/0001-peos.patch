@@ -966,10 +966,10 @@ index 00000000..bebbfdd4
 +)
 diff --git a/Source/WebKit/WPEPlatform/wpe/peos/WPEDisplayPeOS.cpp b/Source/WebKit/WPEPlatform/wpe/peos/WPEDisplayPeOS.cpp
 new file mode 100755
-index 00000000..1d6d2244
+index 00000000..3a9fe789
 --- /dev/null
 +++ b/Source/WebKit/WPEPlatform/wpe/peos/WPEDisplayPeOS.cpp
-@@ -0,0 +1,706 @@
+@@ -0,0 +1,703 @@
 +/*
 + * Copyright (C) 2026 PeOS
 + *
@@ -1307,22 +1307,19 @@ index 00000000..1d6d2244
 +    sendKey(display, WPE_EVENT_KEYBOARD_KEY_DOWN, code, priv->pendingMods, keyval, priv->pendingTime);
 +}
 +
-+// One of WebKit's editing shortcuts (WebEditorClientWPE: Ctrl+C copies,
-+// Ctrl+V pastes, Ctrl+X cuts, Ctrl+Z undoes, Ctrl+Y redoes): what PeOS's
-+// clipboard keys (Caps+A, Caps+S, Caps+D, Caps+Z, Caps+Y) do in a page.
-+static void sendEditingShortcut(WPEDisplayPeOS* display, char letter)
++// PeOS's clipboard keys (Caps+A copies, Caps+S pastes, Caps+D cuts, Caps+Z
++// and Caps+Y undo and redo) come as SLUI_EVENT_CLIPCMD: to the page they
++// are the keyboard's Copy, Paste, Cut, Undo and Redo keys, which WebKit's
++// editor takes on PeOS (WebEditorClientWPE). Ctrl+C and the others reach
++// the page as plain keys.
++static void sendClipboardKey(WPEDisplayPeOS* display, guint keyval, guint keycode)
 +{
 +    auto* priv = display->priv;
 +    if (!priv->view)
 +        return;
-+    static const char row[] = "qwertyuiop\0\0\0\0asdfghjkl\0\0\0\0\0zxcvbnm";
-+    const char* at = static_cast<const char*>(memchr(row, letter, sizeof(row) - 1));
-+    guint keycode = at ? hardwareKeycode(0x10 + (at - row)) : 0;
-+    guint keyval = wpe_unicode_to_keyval(static_cast<unsigned char>(letter));
 +    guint32 time = eventTime();
-+    auto modifiers = static_cast<WPEModifiers>(WPE_MODIFIER_KEYBOARD_CONTROL);
 +    for (auto type : { WPE_EVENT_KEYBOARD_KEY_DOWN, WPE_EVENT_KEYBOARD_KEY_UP }) {
-+        GRefPtr<WPEEvent> event = adoptGRef(wpe_event_keyboard_new(type, priv->view, WPE_INPUT_SOURCE_KEYBOARD, time, modifiers, keycode, keyval));
++        GRefPtr<WPEEvent> event = adoptGRef(wpe_event_keyboard_new(type, priv->view, WPE_INPUT_SOURCE_KEYBOARD, time, static_cast<WPEModifiers>(0), keycode, keyval));
 +        wpe_view_event(priv->view, event.get());
 +    }
 +}
@@ -1478,16 +1475,16 @@ index 00000000..1d6d2244
 +    case SLUI_EVENT_CLIPCMD:
 +        switch (ev.value) {
 +        case SLUI_CLIP_COPY:
-+            sendEditingShortcut(display, 'c');
++            sendClipboardKey(display, WPE_KEY_Copy, 133 + 8);
 +            break;
 +        case SLUI_CLIP_CUT:
-+            sendEditingShortcut(display, 'x');
++            sendClipboardKey(display, WPE_KEY_Cut, 137 + 8);
 +            break;
 +        case SLUI_CLIP_UNDO:
-+            sendEditingShortcut(display, 'z');
++            sendClipboardKey(display, WPE_KEY_Undo, 131 + 8);
 +            break;
 +        case SLUI_CLIP_REDO:
-+            sendEditingShortcut(display, 'y');
++            sendClipboardKey(display, WPE_KEY_Redo, 182 + 8);
 +            break;
 +        case SLUI_CLIP_PASTE:
 +            priv->pastePending = true;
@@ -1500,7 +1497,7 @@ index 00000000..1d6d2244
 +    case SLUI_EVENT_CLIPBOARD:
 +        clipboardFromStarlight(wpe_display_get_clipboard(WPE_DISPLAY(display)), ev.text ? ev.text : "", ev.text ? ev.text_len : 0);
 +        if (std::exchange(priv->pastePending, false))
-+            sendEditingShortcut(display, 'v');
++            sendClipboardKey(display, WPE_KEY_Paste, 135 + 8);
 +        break;
 +    case SLUI_EVENT_CLOSE_REQUEST:
 +        if (priv->view) {
@@ -2182,6 +2179,74 @@ index 00000000..77469380
 +#undef __WPE_PEOS_H_INSIDE__
 +
 +#endif /* __WPE_PEOS_H__ */
+diff --git a/Source/WebKit/WebProcess/WebCoreSupport/wpe/WebEditorClientWPE.cpp b/Source/WebKit/WebProcess/WebCoreSupport/wpe/WebEditorClientWPE.cpp
+index ed7d0527..905da5ed 100644
+--- a/Source/WebKit/WebProcess/WebCoreSupport/wpe/WebEditorClientWPE.cpp
++++ b/Source/WebKit/WebProcess/WebCoreSupport/wpe/WebEditorClientWPE.cpp
+@@ -140,14 +140,49 @@ static constexpr auto keyPressEntries = WTF::toArray<KeyPressEntry>({
+     { '\r',   AltKey | ShiftKey,  "InsertNewline"                              },
+ });
+ 
++#if OS(PEOS)
++// PeOS's clipboard keys are Caps's (Caps+A copies, Caps+S pastes, Caps+D
++// cuts, Caps+Z and Caps+Y undo and redo), in pages too: PeOS's WPE display
++// gives them as the keyboard's Copy, Paste, Cut, Undo and Redo keys. Ctrl+C
++// and the others reach the page as plain keys, and edit nothing.
++static bool isClipboardCommand(const char* name)
++{
++    for (const char* clipboard : { "Copy", "Paste", "PasteAndMatchStyle", "Cut", "Undo", "Redo" }) {
++        if (!strcmp(name, clipboard))
++            return true;
++    }
++    return false;
++}
++
++static const char* clipboardCommandForKey(const String& key)
++{
++    if (key == "Copy"_s)
++        return "Copy";
++    if (key == "Paste"_s)
++        return "Paste";
++    if (key == "Cut"_s)
++        return "Cut";
++    if (key == "Undo"_s)
++        return "Undo";
++    if (key == "Redo"_s)
++        return "Redo";
++    return nullptr;
++}
++#endif
++
+ static const char* interpretKeyEvent(const KeyboardEvent& event)
+ {
+     static NeverDestroyed<HashMap<int, const char*>> keyDownCommandsMap;
+     static NeverDestroyed<HashMap<int, const char*>> keyPressCommandsMap;
+ 
+     if (keyDownCommandsMap.get().isEmpty()) {
+-        for (const auto& entry : keyDownEntries)
++        for (const auto& entry : keyDownEntries) {
++#if OS(PEOS)
++            if (isClipboardCommand(entry.name))
++                continue;
++#endif
+             keyDownCommandsMap.get().set(entry.modifiers << 16 | entry.virtualKey, entry.name);
++        }
+         for (const auto& entry : keyPressEntries)
+             keyPressCommandsMap.get().set(entry.modifiers << 16 | entry.charCode, entry.name);
+     }
+@@ -163,6 +198,12 @@ static const char* interpretKeyEvent(const KeyboardEvent& event)
+         modifiers |= MetaKey;
+ 
+     if (event.type() == eventNames().keydownEvent) {
++#if OS(PEOS)
++        if (!modifiers) {
++            if (const char* command = clipboardCommandForKey(event.key()))
++                return command;
++        }
++#endif
+         int mapKey = modifiers << 16 | event.keyCode();
+         return mapKey ? keyDownCommandsMap.get().get(mapKey) : nullptr;
+     }
 diff --git a/Source/WebKit/WebProcess/glib/WebProcessGLib.cpp b/Source/WebKit/WebProcess/glib/WebProcessGLib.cpp
 index 85bc7f23..ed6ca46f 100644
 --- a/Source/WebKit/WebProcess/glib/WebProcessGLib.cpp

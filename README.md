@@ -53,8 +53,10 @@ small, and listed below.
   are shared memory. The WebProcess draws on the CPU with Skia into a
   shared bitmap; the display copies only what changed into the window.
   Mouse, wheel, keys (the characters from the user's layout), the cursor,
-  and Starlight's clipboard (PeOS's Caps+A, Caps+S keys) become WebKit's
-  events.
+  and Starlight's clipboard become WebKit's events. PeOS copies and pastes
+  with Caps+A and Caps+S, in pages too: they reach WebKit's editor as the
+  keyboard's Copy and Paste keys, while Ctrl+C and Ctrl+V reach the page
+  as plain keys and copy nothing.
 - **No EGL yet**: until PeOS has EGL, the WebProcess makes no EGL display
   and pages are drawn without compositing.
 - **All static**: WebKit's parts are static libraries; GLib's TLS module
