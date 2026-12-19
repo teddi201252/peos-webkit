@@ -966,10 +966,10 @@ index 00000000..bebbfdd4
 +)
 diff --git a/Source/WebKit/WPEPlatform/wpe/peos/WPEDisplayPeOS.cpp b/Source/WebKit/WPEPlatform/wpe/peos/WPEDisplayPeOS.cpp
 new file mode 100755
-index 00000000..3a9fe789
+index 00000000..13a5f2cd
 --- /dev/null
 +++ b/Source/WebKit/WPEPlatform/wpe/peos/WPEDisplayPeOS.cpp
-@@ -0,0 +1,703 @@
+@@ -0,0 +1,802 @@
 +/*
 + * Copyright (C) 2026 PeOS
 + *
@@ -1003,6 +1003,8 @@ index 00000000..3a9fe789
 +
 +#include "config.h"
 +#include "WPEDisplayPeOS.h"
++
++#include "GRefPtrWPE.h" // GRefPtr<WPEEvent>: wpe_event_unref (without it, g_object_unref on an event)
 +
 +#include "WPEExtensions.h"
 +#include "WPEPeOSPrivate.h"
@@ -1155,6 +1157,8 @@ index 00000000..3a9fe789
 +    keymapClass->get_modifiers = wpeKeymapPeOSGetModifiers;
 +}
 +
++static void wpeDisplayPeOSClipboardCopy(WPEDisplayPeOS*, const char* text, size_t length);
++
 +// ---- the clipboard: Starlight's, one text. WebKit's copies go to it
 +// (slui_clipboard_copy); to paste, its text is asked for first
 +// (slui_clipboard_request) and comes as SLUI_EVENT_CLIPBOARD ----
@@ -1178,10 +1182,11 @@ index 00000000..3a9fe789
 +static void wpeClipboardPeOSChanged(WPEClipboard* clipboard, GPtrArray* formats, gboolean isLocal, WPEClipboardContent* content)
 +{
 +    WPE_CLIPBOARD_CLASS(wpe_clipboard_peos_parent_class)->changed(clipboard, formats, isLocal, content);
-+    // WebKit copied: the text to Starlight's clipboard, for every app
++    // WebKit copied: the text to Starlight's clipboard, for every app (to
++    // the host's, hosted)
 +    if (isLocal && content) {
 +        if (const char* text = wpe_clipboard_content_get_text(content))
-+            slui_clipboard_copy(text, strlen(text));
++            wpeDisplayPeOSClipboardCopy(WPE_DISPLAY_PEOS(wpe_clipboard_get_display(clipboard)), text, strlen(text));
 +    }
 +}
 +
@@ -1208,6 +1213,9 @@ index 00000000..3a9fe789
 +// ---- the display ----
 +
 +struct _WPEDisplayPeOSPrivate {
++    bool hosted; // a native app's pages: no window of its own
++    WPEDisplayPeOSHost host;
++    gpointer hostData;
 +    GRefPtr<GSource> inputSource;
 +    GRefPtr<WPEKeymap> keymap;
 +    GRefPtr<WPEClipboard> clipboard;
@@ -1267,6 +1275,8 @@ index 00000000..3a9fe789
 +static void sendFrame(WPEDisplayPeOS* display)
 +{
 +    auto* priv = display->priv;
++    if (priv->hosted)
++        return;
 +    uint32_t w = priv->bodyWidth, h = priv->bodyHeight;
 +    slui_begin_frame();
 +    if (priv->pixelsReady && w && h)
@@ -1327,6 +1337,8 @@ index 00000000..3a9fe789
 +static void layout(WPEDisplayPeOS* display)
 +{
 +    auto* priv = display->priv;
++    if (priv->hosted)
++        return;
 +    uint32_t w = 0, h = 0;
 +    slui_viewport(&w, &h);
 +    if (!w || !h)
@@ -1488,7 +1500,11 @@ index 00000000..3a9fe789
 +            break;
 +        case SLUI_CLIP_PASTE:
 +            priv->pastePending = true;
-+            slui_clipboard_request();
++            if (priv->hosted) {
++                if (priv->host.clipboard_request)
++                    priv->host.clipboard_request(priv->hostData);
++            } else
++                slui_clipboard_request();
 +            break;
 +        default:
 +            break;
@@ -1510,13 +1526,10 @@ index 00000000..3a9fe789
 +    }
 +}
 +
-+static void pump(WPEDisplayPeOS* display)
++// A key's character can come in the next read: the key waits for it a
++// little (sent at once, the key and then its character typed twice).
++static void waitForCharacter(WPEDisplayPeOS* display)
 +{
-+    slui_event_t ev;
-+    while (slui_poll_event(&ev))
-+        handleEvent(display, ev);
-+    // A key's character can come in the next read: the key waits for it a
-+    // little (sent at once, the key and then its character typed twice).
 +    auto* priv = display->priv;
 +    if (priv->keyPending && !priv->pendingTimer) {
 +        priv->pendingTimer = g_timeout_add(60, [](gpointer data) -> gboolean {
@@ -1528,10 +1541,21 @@ index 00000000..3a9fe789
 +    }
 +}
 +
++static void pump(WPEDisplayPeOS* display)
++{
++    slui_event_t ev;
++    while (slui_poll_event(&ev))
++        handleEvent(display, ev);
++    waitForCharacter(display);
++}
++
 +static gboolean wpeDisplayPeOSConnect(WPEDisplay* display, GError** error)
 +{
 +    auto* displayPeOS = WPE_DISPLAY_PEOS(display);
 +    auto* priv = displayPeOS->priv;
++    // hosted: the app has the window, and forwards its events
++    if (priv->hosted)
++        return TRUE;
 +    // Starlight reads the frames from the standard output, a line each
 +    setvbuf(stdout, nullptr, _IOLBF, 0);
 +    // Hello: Starlight answers with the body's size, then the pixels
@@ -1587,7 +1611,7 @@ index 00000000..3a9fe789
 +{
 +    auto* toplevel = WPE_TOPLEVEL(g_object_new(WPE_TYPE_TOPLEVEL_PEOS, "display", display, nullptr));
 +    auto* priv = WPE_DISPLAY_PEOS(display)->priv;
-+    if (priv->bodyWidth)
++    if (!priv->hosted && priv->bodyWidth)
 +        wpe_toplevel_resized(toplevel, priv->bodyWidth, priv->bodyHeight);
 +    return toplevel;
 +}
@@ -1632,6 +1656,12 @@ index 00000000..3a9fe789
 +void wpeDisplayPeOSSetView(WPEDisplayPeOS* display, WPEView* view)
 +{
 +    auto* priv = display->priv;
++    if (priv->hosted) {
++        // the host says which page takes the input; a page leaving lets it go
++        if (!view || !priv->view)
++            priv->view = view;
++        return;
++    }
 +    priv->view = view;
 +    if (view && priv->bodyWidth) {
 +        if (auto* toplevel = wpe_view_get_toplevel(view))
@@ -1657,8 +1687,33 @@ index 00000000..3a9fe789
 +    slui_pixels_damage(x, y, width, height);
 +}
 +
-+void wpeDisplayPeOSSetCursor(WPEDisplayPeOS*, const char* name)
++static void wpeDisplayPeOSClipboardCopy(WPEDisplayPeOS* display, const char* text, size_t length)
 +{
++    auto* priv = display->priv;
++    if (!priv->hosted)
++        slui_clipboard_copy(text, length);
++    else if (priv->host.clipboard_copy)
++        priv->host.clipboard_copy(text, length, priv->hostData);
++}
++
++bool wpeDisplayPeOSHostFrame(WPEDisplayPeOS* display, WPEView* view, const uint8_t* pixels, unsigned stride, int width, int height, const WPERectangle* rects, unsigned nRects)
++{
++    auto* priv = display->priv;
++    if (!priv->hosted)
++        return false;
++    if (priv->host.frame)
++        priv->host.frame(view, pixels, stride, width, height, rects, nRects, priv->hostData);
++    return true;
++}
++
++void wpeDisplayPeOSSetCursor(WPEDisplayPeOS* display, WPEView* view, const char* name)
++{
++    auto* priv = display->priv;
++    if (priv->hosted) {
++        if (priv->host.cursor)
++            priv->host.cursor(view, name, priv->hostData);
++        return;
++    }
 +    slui_cursor_t cursor = SLUI_CURSOR_ARROW;
 +    if (!g_strcmp0(name, "pointer"))
 +        cursor = SLUI_CURSOR_HAND;
@@ -1673,12 +1728,56 @@ index 00000000..3a9fe789
 +{
 +    return WPE_DISPLAY(g_object_new(WPE_TYPE_DISPLAY_PEOS, nullptr));
 +}
++
++WPEDisplay* wpe_display_peos_new_hosted(const WPEDisplayPeOSHost* host, gpointer userData)
++{
++    g_return_val_if_fail(host, nullptr);
++    auto* display = WPE_DISPLAY_PEOS(g_object_new(WPE_TYPE_DISPLAY_PEOS, nullptr));
++    auto* priv = display->priv;
++    priv->hosted = true;
++    priv->host = *host;
++    priv->hostData = userData;
++    return WPE_DISPLAY(display);
++}
++
++void wpe_display_peos_set_input_view(WPEDisplayPeOS* display, WPEView* view)
++{
++    g_return_if_fail(WPE_IS_DISPLAY_PEOS(display));
++    auto* priv = display->priv;
++    if (priv->view == view)
++        return;
++    flushPendingKey(display);
++    if (priv->view)
++        wpe_view_focus_out(priv->view);
++    priv->view = view;
++    // a new page: the pointer comes in again, no button held
++    priv->pointerInside = false;
++    priv->buttons = 0;
++    if (view)
++        wpe_view_focus_in(view);
++}
++
++void wpe_display_peos_handle_event(WPEDisplayPeOS* display, const slui_event_t* event)
++{
++    g_return_if_fail(WPE_IS_DISPLAY_PEOS(display));
++    g_return_if_fail(event);
++    handleEvent(display, *event);
++    waitForCharacter(display);
++}
++
++void wpe_display_peos_resize_view(WPEView* view, int width, int height)
++{
++    g_return_if_fail(WPE_IS_VIEW(view));
++    if (auto* toplevel = wpe_view_get_toplevel(view))
++        wpe_toplevel_resized(toplevel, width, height);
++    wpe_view_resized(view, width, height);
++}
 diff --git a/Source/WebKit/WPEPlatform/wpe/peos/WPEDisplayPeOS.h b/Source/WebKit/WPEPlatform/wpe/peos/WPEDisplayPeOS.h
 new file mode 100755
-index 00000000..32250b0e
+index 00000000..04cf7dbb
 --- /dev/null
 +++ b/Source/WebKit/WPEPlatform/wpe/peos/WPEDisplayPeOS.h
-@@ -0,0 +1,44 @@
+@@ -0,0 +1,88 @@
 +/*
 + * Copyright (C) 2026 PeOS
 + *
@@ -1711,6 +1810,7 @@ index 00000000..32250b0e
 +#endif
 +
 +#include <glib-object.h>
++#include <peos/starlight_ui.h>
 +#include <wpe/wpe-platform.h>
 +
 +G_BEGIN_DECLS
@@ -1720,15 +1820,58 @@ index 00000000..32250b0e
 +
 +WPE_API WPEDisplay *wpe_display_peos_new (void);
 +
++/*
++ * Hosted: the pages of a native app, which owns the Starlight window and
++ * shows them in it (PeOS's web view, peos/webview.h). No window of its
++ * own: the app forwards the window's events that fall on a page
++ * (wpe_display_peos_handle_event: SLUI's events, the pointer's place made
++ * the page's), says each page's size (wpe_display_peos_resize_view) and
++ * which one takes the input; the frames, the pointer's shape and the
++ * clipboard go to these functions.
++ */
++typedef struct {
++    /* A view's frame: its pixels (ARGB8888, stride bytes a row,
++     * width x height), only rects changed (none: all of it). */
++    void (*frame) (WPEView            *view,
++                   const guint8       *pixels,
++                   guint               stride,
++                   int                 width,
++                   int                 height,
++                   const WPERectangle *rects,
++                   guint               n_rects,
++                   gpointer            user_data);
++    /* The pointer's shape over a view, a CSS cursor's name. */
++    void (*cursor) (WPEView    *view,
++                    const char *name,
++                    gpointer    user_data);
++    /* WebKit copied: the text for PeOS's clipboard. */
++    void (*clipboard_copy) (const char *text,
++                            gsize       length,
++                            gpointer    user_data);
++    /* A paste: the clipboard's text is wanted, given back as a
++     * SLUI_EVENT_CLIPBOARD to wpe_display_peos_handle_event. */
++    void (*clipboard_request) (gpointer user_data);
++} WPEDisplayPeOSHost;
++
++WPE_API WPEDisplay *wpe_display_peos_new_hosted        (const WPEDisplayPeOSHost *host,
++                                                        gpointer                  user_data);
++WPE_API void        wpe_display_peos_set_input_view    (WPEDisplayPeOS           *display,
++                                                        WPEView                  *view);
++WPE_API void        wpe_display_peos_handle_event      (WPEDisplayPeOS           *display,
++                                                        const slui_event_t       *event);
++WPE_API void        wpe_display_peos_resize_view       (WPEView                  *view,
++                                                        int                       width,
++                                                        int                       height);
++
 +G_END_DECLS
 +
 +#endif /* WPEDisplayPeOS_h */
 diff --git a/Source/WebKit/WPEPlatform/wpe/peos/WPEPeOSPrivate.h b/Source/WebKit/WPEPlatform/wpe/peos/WPEPeOSPrivate.h
 new file mode 100755
-index 00000000..538b6b09
+index 00000000..0fb1a85a
 --- /dev/null
 +++ b/Source/WebKit/WPEPlatform/wpe/peos/WPEPeOSPrivate.h
-@@ -0,0 +1,47 @@
+@@ -0,0 +1,50 @@
 +/*
 + * Copyright (C) 2026 PeOS
 + *
@@ -1770,7 +1913,10 @@ index 00000000..538b6b09
 +// The pixels changed there: Starlight shows them.
 +void wpeDisplayPeOSDamage(WPEDisplayPeOS*, uint32_t x, uint32_t y, uint32_t width, uint32_t height);
 +// The pointer Starlight shows over the page, from a CSS cursor's name.
-+void wpeDisplayPeOSSetCursor(WPEDisplayPeOS*, const char* name);
++void wpeDisplayPeOSSetCursor(WPEDisplayPeOS*, WPEView*, const char* name);
++// Hosted (wpe_display_peos_new_hosted): the frame goes to the host. True
++// when it went.
++bool wpeDisplayPeOSHostFrame(WPEDisplayPeOS*, WPEView*, const uint8_t* pixels, unsigned stride, int width, int height, const WPERectangle* rects, unsigned nRects);
 +
 +#include "WPEViewPeOS.h"
 +// The page's last frame copied again into the window's pixels (Starlight
@@ -1887,10 +2033,10 @@ index 00000000..8affece6
 +#endif /* WPEToplevelPeOS_h */
 diff --git a/Source/WebKit/WPEPlatform/wpe/peos/WPEViewPeOS.cpp b/Source/WebKit/WPEPlatform/wpe/peos/WPEViewPeOS.cpp
 new file mode 100755
-index 00000000..fa347b54
+index 00000000..991a5357
 --- /dev/null
 +++ b/Source/WebKit/WPEPlatform/wpe/peos/WPEViewPeOS.cpp
-@@ -0,0 +1,198 @@
+@@ -0,0 +1,207 @@
 +/*
 + * Copyright (C) 2026 PeOS
 + *
@@ -1964,6 +2110,14 @@ index 00000000..fa347b54
 +    if (!WPE_IS_BUFFER_SHM(buffer))
 +        return;
 +    auto* display = displayOf(view);
++    {
++        // hosted: the frame to the native app that shows it
++        auto* shm = WPE_BUFFER_SHM(buffer);
++        gsize size = 0;
++        const auto* data = static_cast<const uint8_t*>(g_bytes_get_data(wpe_buffer_shm_get_data(shm), &size));
++        if (wpeDisplayPeOSHostFrame(display, view, data, wpe_buffer_shm_get_stride(shm), wpe_buffer_get_width(buffer), wpe_buffer_get_height(buffer), rects, nRects))
++            return;
++    }
 +    uint32_t width = 0, height = 0, pitch = 0;
 +    uint32_t* pixels = wpeDisplayPeOSPixels(display, &width, &height, &pitch);
 +    if (!pixels)
@@ -2020,6 +2174,7 @@ index 00000000..fa347b54
 +        wpeDisplayPeOSSetView(displayOf(view), view);
 +        wpe_view_map(view);
 +        wpe_view_focus_in(view);
++        // hosted: every page drawn while it is open (the host shows one)
 +    }), nullptr);
 +
 +    auto* priv = WPE_VIEW_PEOS(view)->priv;
@@ -2070,7 +2225,7 @@ index 00000000..fa347b54
 +
 +static void wpeViewPeOSSetCursorFromName(WPEView* view, const char* name)
 +{
-+    wpeDisplayPeOSSetCursor(displayOf(view), name);
++    wpeDisplayPeOSSetCursor(displayOf(view), view, name);
 +}
 +
 +static gboolean wpeViewPeOSCanBeMapped(WPEView*)

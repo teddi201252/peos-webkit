@@ -6,12 +6,17 @@ browser, moves to for PeOS 1.0. Pegasus keeps its name, its interface and
 its design; WebKit draws the pages and runs their JavaScript, in processes
 of its own.
 
-The port goes step by step. Today **WebKit draws pages in a Starlight
-window**: the app, its WebProcess and its NetworkProcess run inside PeOS,
-pages come over HTTPS, the mouse, the keyboard and the clipboard work, and
+The port goes step by step. Today **Pegasus shows the sites with
+WebKit**, through PeOS's **web view**: a program of its own (`webview/`,
+WebKit's UIProcess) that a native app starts and talks to over a PeOS
+channel, with PeOS's protocol (`peos/webview.h`, in PeOS's SDK). The app
+sends the window's events and commands (go to, back, find, zoom), the web
+view answers with the page's frames in shared memory and its state
+(address, title, loading, downloads, permissions). One program on the disk
+is the web view, WebKit's WebProcess and its NetworkProcess. Pages come
+over HTTPS, the mouse, the keyboard and PeOS's clipboard work, and
 **JavaScriptCore** runs with its interpreter and every JIT (Baseline, DFG,
-FTL, WebAssembly). The browser's own interface, the media and the GPU come
-next.
+FTL, WebAssembly). The media and the GPU come next.
 
 It is also meant as an example: how a big C++ program written for Linux
 meets a system that is not POSIX. PeOS has no signals, no `fork`, and never
@@ -30,6 +35,8 @@ small, and listed below.
 | --- | --- |
 | `build.sh` | downloads the WPE release (checked by SHA-256), unpacks it under git, applies the patch, builds with CMake and Ninja and PeOS's toolchain |
 | `patches/0001-peos.patch` | every change to WebKit's sources, against the release |
+| `webview/` | PeOS's web view (`webview.c`, GLib and WebKit's API) and the one `main` of the web view, the WebProcess and the NetworkProcess (`main.cpp`) |
+| `data/` | what goes beside it in `/system/webkit`: Fontconfig's configuration (the pages' fonts and CSS families) and the web's file types |
 | `LICENSE` | the GNU LGPL 2.1, WebKit's licence; each file the patch touches keeps its own (LGPL 2.1 or BSD) |
 
 ## What the patch does

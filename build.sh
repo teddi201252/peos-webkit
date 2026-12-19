@@ -14,6 +14,7 @@
 #   userland/ports/webkit/build.sh jstests JavaScriptCore's tests (JSTests), from WebKit's tag
 #   userland/ports/webkit/build.sh webkit  WebKit whole (PORT=WPE), static: build-wpe
 #                                          (WEBKIT_TARGETS: only those ninja targets)
+#   userland/ports/webkit/build.sh webview build/webkit/webkit: webview and WebKit's processes
 #
 # The same file is at the top of the public repository peos-webkit: there
 # PEOS_DIR names a PeOS checkout (by default ../peos, beside it), whose
@@ -243,7 +244,7 @@ webkit() {
 # make test-wpe's app (tests/webkit/wpecheck): WebKit's UIProcess in a
 # Starlight window. Linked as WPEWebProcess is (ninja's own command, its
 # main object swapped): the same libraries in the same order. Into
-# build/webkit with the two processes, without their symbols.
+# build/webkit without its symbols; its processes are build/webkit/webkit's.
 wpecheck() {
     toolchain
     local b="$WK/build-wpe"
@@ -260,11 +261,32 @@ wpecheck() {
     cmd="${cmd//$main/$b/wpecheck.o}"
     cmd="${cmd//-o bin\/WPEWebProcess/-o bin/wpecheck}"
     (cd "$b" && eval "$cmd")
-    local p
-    for p in wpecheck WPEWebProcess WPENetworkProcess; do
-        "$TC/x86_64-peos-strip" -o "$OUT/$p" "$b/bin/$p"
-    done
-    echo "webkit: build/webkit/{wpecheck,WPEWebProcess,WPENetworkProcess} ($(du -ch "$OUT"/wpecheck "$OUT"/WPE*Process | tail -1 | cut -f1))"
+    "$TC/x86_64-peos-strip" -o "$OUT/wpecheck" "$b/bin/wpecheck"
+    echo "webkit: build/webkit/wpecheck ($(du -h "$OUT/wpecheck" | cut -f1)); its processes: build.sh webview"
+}
+
+# webview (PeOS's web view, phase 5: webview/webview.c) and WebKit's
+# WebProcess and NetworkProcess as one program (webview/main.cpp chooses by
+# its name): build/webkit/webkit, the links and data/ go to /system/webkit.
+# Linked as WPEWebProcess is, its main object swapped.
+webview() {
+    toolchain
+    local b="$WK/build-wpe"
+    mkdir -p "$OUT"
+    local inc="$WK/wpe-install/usr/local/include/wpe-webkit-2.0"
+    rm -rf "$WK/wpe-install"
+    DESTDIR="$WK/wpe-install" cmake --install "$b" --component Development > "$WK/logs/wpe-install.txt"
+    local flags=(-I"$inc" -I"$inc/wpe-platform" $("$WK/pkg-config" --cflags gio-2.0 libsoup-3.0 xkbcommon))
+    "$WK/peos-gcc" -O2 -std=gnu11 -Wall -c "$PORT/webview/webview.c" -o "$b/webview.o" "${flags[@]}"
+    "$WK/peos-g++" -O2 -c "$PORT/webview/main.cpp" -o "$b/webview-main.o"
+    local cmd main="Source/WebKit/CMakeFiles/WebProcess.dir/WebProcess/EntryPoint/unix/WebProcessMain.cpp.o"
+    cmd="$(cd "$b" && ninja -t commands bin/WPEWebProcess | tail -1)"
+    case "$cmd" in *"$main"*) ;; *) echo "webkit: WPEWebProcess's link has no $main"; exit 1 ;; esac
+    cmd="${cmd//$main/$b/webview-main.o $b/webview.o}"
+    cmd="${cmd//-o bin\/WPEWebProcess/-o bin/webkit}"
+    (cd "$b" && eval "$cmd")
+    "$TC/x86_64-peos-strip" -o "$OUT/webkit" "$b/bin/webkit"
+    echo "webkit: build/webkit/webkit ($(du -h "$OUT/webkit" | cut -f1)): webview, WPEWebProcess, WPENetworkProcess"
 }
 
 # JavaScriptCore's own tests (JSTests: not in the WPE tarball), from
@@ -286,5 +308,6 @@ case "${1:-jsc}" in
     jstests) jstests ;;
     webkit) webkit ;;
     wpecheck) wpecheck ;;
-    *) echo "usage: $0 fetch|patch|save|jsc|jstests|webkit|wpecheck"; exit 1 ;;
+    webview) webview ;;
+    *) echo "usage: $0 fetch|patch|save|jsc|jstests|webkit|wpecheck|webview"; exit 1 ;;
 esac

@@ -57,6 +57,7 @@ back into `patches/0001-peos.patch`.
 ```
 ./build.sh webkit    # WebKit whole (PORT=WPE), static: hours the first time
 ./build.sh wpecheck  # the test app, linked as the WebProcess is; into build/webkit
+./build.sh webview   # the web view, the WebProcess and the NetworkProcess: build/webkit/webkit
 ```
 
 Under WSL the toolchain, the sysroot and the packages are copied into
@@ -75,4 +76,6 @@ make test-jsc262    # test262 (python3 tools/test262.py --fetch first)
 make test-jstests   # ...each in its own jsc
 make bench-jsc      # the same script as Pegasus's engine, timed
 make test-wpe       # WebKit in a Starlight window: pages, HTTPS, input
+make test-webview   # the web view from a native app: the same through its protocol
+make test-pegasus-webkit   # Pegasus with WebKit: input, find, zoom, tabs, back, a download
 ```

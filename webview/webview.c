@@ -1,0 +1,703 @@
+// webview: PeOS's web view, WebKit's side (peos/webview.h;
+// docs/webkit-port-plan.md, phase 5). A native app (Pegasus) starts it with
+// a channel (PEOS_WEBVIEW_FD) and shows its pages in its own window: here
+// WebKit's UIProcess makes one web view a page, on PeOS's WPE display in
+// its hosted mode (wpe_display_peos_new_hosted): the app's window events
+// come over the channel and go to the display as SLUI's; each page's
+// frames are copied into a shared memory of its own, whose descriptor and
+// changed parts go to the app. argv[1]: the folder for the pages' data.
+//
+// The same program is WebKit's WebProcess and NetworkProcess (main.cpp):
+// one copy of WebKit on the disk.
+#include <errno.h>
+#include <glib-unix.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <wpe/webkit.h>
+#include <wpe/peos/wpe-peos.h>
+
+#include <peos/peos.h>
+#include <peos/webview.h>
+
+#define PAGES 64
+
+typedef struct {
+    uint32_t id;               // the app's number; 0: free
+    WebKitWebView *web_view;
+    WPEView *view;
+    int64_t surface_fd;
+    uint8_t *surface;          // mapped read-write here, read-only in the app
+    uint32_t w, h, stride;     // the page's size; the memory may be larger
+    uint64_t surface_len;
+} page_t;
+
+static int64_t g_fd = -1;
+static WPEDisplay *g_display;
+static WebKitNetworkSession *g_session;
+static page_t g_pages[PAGES];
+static GHashTable *g_asks;     // request number -> WebKitPermissionRequest
+static int32_t g_next_ask = 1;
+
+// ---- the channel ----
+
+static void send_msg(uint32_t type, uint32_t view, int32_t a, int32_t b, int32_t c, int32_t d,
+                     const char *text, int64_t attach_fd)
+{
+    uint8_t buf[PEOS_CHANNEL_MSG_MAX];
+    peos_webview_msg_t m;
+    memset(&m, 0, sizeof(m));
+    m.type = type;
+    m.view = view;
+    m.v[0] = a;
+    m.v[1] = b;
+    m.v[2] = c;
+    m.v[3] = d;
+    size_t len = text ? strlen(text) : 0;
+    if (len > PEOS_WV_TEXT_MAX)
+        len = PEOS_WV_TEXT_MAX;
+    m.text_len = (uint32_t)len;
+    memcpy(buf, &m, sizeof(m));
+    if (len)
+        memcpy(buf + sizeof(m), text, len);
+    peos_channel_msg_t cm;
+    memset(&cm, 0, sizeof(cm));
+    cm.data = buf;
+    cm.len = (uint32_t)(sizeof(m) + len);
+    if (attach_fd >= 0) {
+        cm.nfds = 1;
+        cm.fds[0].fd = (int32_t)attach_fd;
+        cm.fds[0].rights = PEOS_FD_RD | PEOS_FD_MAP;
+    }
+    if (peos_channel_send(g_fd, &cm, 0) < 0)
+        exit(0);   // the app is gone
+}
+
+static page_t *page_by_id(uint32_t id)
+{
+    for (int i = 0; i < PAGES; i++)
+        if (g_pages[i].id == id && id)
+            return &g_pages[i];
+    return NULL;
+}
+
+static page_t *page_by_view(WPEView *view)
+{
+    for (int i = 0; i < PAGES; i++)
+        if (g_pages[i].id && g_pages[i].view == view)
+            return &g_pages[i];
+    return NULL;
+}
+
+static page_t *page_by_web_view(WebKitWebView *web_view)
+{
+    for (int i = 0; i < PAGES; i++)
+        if (g_pages[i].id && g_pages[i].web_view == web_view)
+            return &g_pages[i];
+    return NULL;
+}
+
+// The page's memory, at least w x h; a new one goes to the app.
+static void surface_for(page_t *p, uint32_t w, uint32_t h)
+{
+    if (!w)
+        w = 1;
+    if (!h)
+        h = 1;
+    uint32_t stride = w * 4u;
+    uint64_t len = (uint64_t)stride * h;
+    if (p->surface && len <= p->surface_len && stride == p->stride) {
+        p->w = w;
+        p->h = h;
+        return;
+    }
+    if (p->surface)
+        (void)peos_munmap((uint64_t)(uintptr_t)p->surface, p->surface_len);
+    if (p->surface_fd >= 0)
+        (void)peos_fclose((uint64_t)p->surface_fd);
+    p->surface = NULL;
+    p->surface_fd = peos_shm_create_fd(len);
+    if (p->surface_fd < 0)
+        return;
+    uint64_t a = peos_shm_view(p->surface_fd, 0, 0, len, PEOS_PROT_READ | PEOS_PROT_WRITE, 0);
+    if (a == (uint64_t)-1 || !a)
+        return;
+    p->surface = (uint8_t *)(uintptr_t)a;
+    p->surface_len = len;
+    p->w = w;
+    p->h = h;
+    p->stride = stride;
+    memset(p->surface, 0xff, len);   // white until the page draws
+    send_msg(PEOS_WV_SURFACE, p->id, (int32_t)w, (int32_t)h, (int32_t)stride, 0, NULL, p->surface_fd);
+}
+
+// ---- the display's host ----
+
+static void on_frame(WPEView *view, const guint8 *pixels, guint stride, int width, int height,
+                     const WPERectangle *rects, guint n_rects, gpointer data)
+{
+    (void)data;
+    page_t *p = page_by_view(view);
+    if (!p || !p->surface || !pixels)
+        return;
+    int mw = width < (int)p->w ? width : (int)p->w, mh = height < (int)p->h ? height : (int)p->h;
+    WPERectangle whole = { 0, 0, mw, mh };
+    if (!n_rects) {
+        rects = &whole;
+        n_rects = 1;
+    }
+    int bx0 = mw, by0 = mh, bx1 = 0, by1 = 0;
+    for (guint i = 0; i < n_rects; i++) {
+        int x0 = rects[i].x < 0 ? 0 : rects[i].x, y0 = rects[i].y < 0 ? 0 : rects[i].y;
+        int x1 = rects[i].x + rects[i].width, y1 = rects[i].y + rects[i].height;
+        if (x1 > mw)
+            x1 = mw;
+        if (y1 > mh)
+            y1 = mh;
+        if (x1 <= x0 || y1 <= y0)
+            continue;
+        for (int y = y0; y < y1; y++)
+            memcpy(p->surface + (size_t)y * p->stride + (size_t)x0 * 4u, pixels + (size_t)y * stride + (size_t)x0 * 4u,
+                   (size_t)(x1 - x0) * 4u);
+        if (x0 < bx0)
+            bx0 = x0;
+        if (y0 < by0)
+            by0 = y0;
+        if (x1 > bx1)
+            bx1 = x1;
+        if (y1 > by1)
+            by1 = y1;
+    }
+    if (bx1 > bx0 && by1 > by0)
+        send_msg(PEOS_WV_DAMAGE, p->id, bx0, by0, bx1 - bx0, by1 - by0, NULL, -1);
+}
+
+static void on_cursor(WPEView *view, const char *name, gpointer data)
+{
+    (void)data;
+    page_t *p = page_by_view(view);
+    if (!p)
+        return;
+    slui_cursor_t c = SLUI_CURSOR_ARROW;
+    if (!g_strcmp0(name, "pointer"))
+        c = SLUI_CURSOR_HAND;
+    else if (!g_strcmp0(name, "text") || !g_strcmp0(name, "vertical-text"))
+        c = SLUI_CURSOR_TEXT;
+    else if (!g_strcmp0(name, "none"))
+        c = SLUI_CURSOR_NONE;
+    send_msg(PEOS_WV_CURSOR, p->id, (int32_t)c, 0, 0, 0, NULL, -1);
+}
+
+static void on_copy(const char *text, gsize length, gpointer data)
+{
+    (void)data;
+    char *t = g_strndup(text, length);
+    send_msg(PEOS_WV_COPY, 0, 0, 0, 0, 0, t, -1);
+    g_free(t);
+}
+
+static void on_paste(gpointer data)
+{
+    (void)data;
+    send_msg(PEOS_WV_PASTE, 0, 0, 0, 0, 0, NULL, -1);
+}
+
+// ---- a page's web view ----
+
+static void send_state(page_t *p)
+{
+    int32_t flags = 0;
+    if (webkit_web_view_is_loading(p->web_view))
+        flags |= PEOS_WV_STATE_LOADING;
+    if (webkit_web_view_can_go_back(p->web_view))
+        flags |= PEOS_WV_STATE_CAN_BACK;
+    if (webkit_web_view_can_go_forward(p->web_view))
+        flags |= PEOS_WV_STATE_CAN_FORWARD;
+    const char *uri = webkit_web_view_get_uri(p->web_view);
+    if (uri && !strncmp(uri, "https:", 6) && webkit_web_view_get_tls_info(p->web_view, NULL, NULL))
+        flags |= PEOS_WV_STATE_SECURE;
+    int32_t progress = (int32_t)(webkit_web_view_get_estimated_load_progress(p->web_view) * 1000.0);
+    send_msg(PEOS_WV_STATE, p->id, flags, progress, 0, 0, NULL, -1);
+}
+
+static void on_notify(GObject *object, GParamSpec *spec, gpointer data)
+{
+    (void)data;
+    page_t *p = page_by_web_view(WEBKIT_WEB_VIEW(object));
+    if (!p)
+        return;
+    const char *name = g_param_spec_get_name(spec);
+    if (!strcmp(name, "uri"))
+        send_msg(PEOS_WV_URI, p->id, 0, 0, 0, 0, webkit_web_view_get_uri(p->web_view), -1);
+    else if (!strcmp(name, "title"))
+        send_msg(PEOS_WV_TITLE, p->id, 0, 0, 0, 0, webkit_web_view_get_title(p->web_view), -1);
+    else
+        send_state(p);
+}
+
+static gboolean on_load_failed(WebKitWebView *web_view, WebKitLoadEvent event, char *uri, GError *error, gpointer data)
+{
+    (void)event;
+    (void)uri;
+    (void)data;
+    page_t *p = page_by_web_view(web_view);
+    if (p && error && !g_error_matches(error, WEBKIT_NETWORK_ERROR, WEBKIT_NETWORK_ERROR_CANCELLED))
+        send_msg(PEOS_WV_FAILED, p->id, 0, 0, 0, 0, error->message, -1);
+    return FALSE;   // WebKit's own error page
+}
+
+// A link or a script opening a new page: the app makes it (a new tab).
+static WebKitWebView *on_create(WebKitWebView *web_view, WebKitNavigationAction *action, gpointer data)
+{
+    (void)data;
+    page_t *p = page_by_web_view(web_view);
+    WebKitURIRequest *req = webkit_navigation_action_get_request(action);
+    if (p && req)
+        send_msg(PEOS_WV_OPEN, p->id, 0, 0, 0, 0, webkit_uri_request_get_uri(req), -1);
+    return NULL;
+}
+
+// The page's origin ("https://host[:port]"), as the app keeps its choices.
+static char *page_origin(WebKitWebView *web_view)
+{
+    const char *uri = webkit_web_view_get_uri(web_view);
+    GUri *u = uri ? g_uri_parse(uri, G_URI_FLAGS_NONE, NULL) : NULL;
+    if (!u)
+        return g_strdup("");
+    char *o = g_uri_get_port(u) > 0 ? g_strdup_printf("%s://%s:%d", g_uri_get_scheme(u), g_uri_get_host(u), g_uri_get_port(u))
+                                    : g_strdup_printf("%s://%s", g_uri_get_scheme(u), g_uri_get_host(u));
+    g_uri_unref(u);
+    return o;
+}
+
+static gboolean on_permission(WebKitWebView *web_view, WebKitPermissionRequest *request, gpointer data)
+{
+    (void)data;
+    page_t *p = page_by_web_view(web_view);
+    int32_t kind = 0;
+    if (WEBKIT_IS_NOTIFICATION_PERMISSION_REQUEST(request))
+        kind = PEOS_WV_ASK_NOTIFICATIONS;
+    else if (WEBKIT_IS_GEOLOCATION_PERMISSION_REQUEST(request))
+        kind = PEOS_WV_ASK_LOCATION;
+    else if (WEBKIT_IS_USER_MEDIA_PERMISSION_REQUEST(request)) {
+        WebKitUserMediaPermissionRequest *m = WEBKIT_USER_MEDIA_PERMISSION_REQUEST(request);
+        kind = webkit_user_media_permission_is_for_video_device(m) ? PEOS_WV_ASK_CAMERA : PEOS_WV_ASK_MICROPHONE;
+    }
+    if (!p || !kind) {
+        webkit_permission_request_deny(request);
+        return TRUE;
+    }
+    int32_t n = g_next_ask++;
+    g_hash_table_insert(g_asks, GINT_TO_POINTER(n), g_object_ref(request));
+    char *origin = page_origin(web_view);
+    send_msg(PEOS_WV_ASK, p->id, n, kind, 0, 0, origin, -1);
+    g_free(origin);
+    return TRUE;
+}
+
+// The link under the pointer, for the app's status line.
+static void on_target(WebKitWebView *web_view, WebKitHitTestResult *hit, guint modifiers, gpointer data)
+{
+    (void)modifiers;
+    (void)data;
+    page_t *p = page_by_web_view(web_view);
+    if (!p)
+        return;
+    const char *link = webkit_hit_test_result_context_is_link(hit) ? webkit_hit_test_result_get_link_uri(hit) : NULL;
+    send_msg(PEOS_WV_LINK, p->id, 0, 0, 0, 0, link ? link : "", -1);
+}
+
+// A site's notification (after the user allowed it): the app shows it.
+static gboolean on_notification(WebKitWebView *web_view, WebKitNotification *n, gpointer data)
+{
+    (void)data;
+    page_t *p = page_by_web_view(web_view);
+    if (!p)
+        return TRUE;
+    char *origin = page_origin(web_view);
+    char *text = g_strdup_printf("%s\n%s\n%s", origin, webkit_notification_get_title(n) ? webkit_notification_get_title(n) : "",
+                                 webkit_notification_get_body(n) ? webkit_notification_get_body(n) : "");
+    send_msg(PEOS_WV_NOTIFY, p->id, 0, 0, 0, 0, text, -1);
+    g_free(text);
+    g_free(origin);
+    return TRUE;
+}
+
+static void on_terminated(WebKitWebView *web_view, WebKitWebProcessTerminationReason reason, gpointer data)
+{
+    (void)data;
+    page_t *p = page_by_web_view(web_view);
+    if (p)
+        send_msg(PEOS_WV_GONE, p->id, (int32_t)reason, 0, 0, 0, NULL, -1);
+}
+
+static void on_counted(WebKitFindController *find, guint matches, gpointer data)
+{
+    page_t *p = data;
+    (void)find;
+    send_msg(PEOS_WV_FOUND, p->id, (int32_t)matches, 0, 0, 0, NULL, -1);
+}
+
+static void on_not_found(WebKitFindController *find, gpointer data)
+{
+    page_t *p = data;
+    (void)find;
+    send_msg(PEOS_WV_FOUND, p->id, 0, 0, 0, 0, NULL, -1);
+}
+
+// ---- downloads ----
+
+static void dl_send(WebKitDownload *dl, int32_t state)
+{
+    int32_t id = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(dl), "peos-id"));
+    WebKitWebView *wvw = webkit_download_get_web_view(dl);
+    page_t *p = wvw ? page_by_web_view(wvw) : NULL;
+    guint64 got = webkit_download_get_received_data_length(dl);
+    WebKitURIResponse *r = webkit_download_get_response(dl);
+    guint64 all = r ? webkit_uri_response_get_content_length(r) : 0;
+    send_msg(PEOS_WV_DOWNLOAD, p ? p->id : 0, id, state, (int32_t)(got / 1024u), (int32_t)(all / 1024u),
+             webkit_download_get_destination(dl), -1);
+}
+
+static void on_dl_received(WebKitDownload *dl, guint64 len, gpointer data)
+{
+    (void)len;
+    (void)data;
+    static gint64 last;
+    gint64 now = g_get_monotonic_time();
+    if (now - last < 250000)   // four a second at most
+        return;
+    last = now;
+    dl_send(dl, PEOS_WV_DL_PROGRESS);
+}
+
+static void on_dl_finished(WebKitDownload *dl, gpointer data)
+{
+    (void)data;
+    dl_send(dl, PEOS_WV_DL_DONE);
+}
+
+static void on_dl_failed(WebKitDownload *dl, GError *error, gpointer data)
+{
+    (void)error;
+    (void)data;
+    dl_send(dl, PEOS_WV_DL_FAILED);
+}
+
+// The file: /downloads/<the name the site suggests>, not over another one.
+static gboolean on_dl_destination(WebKitDownload *dl, char *name, gpointer data)
+{
+    (void)data;
+    char *base = g_path_get_basename(name && *name ? name : "download");
+    g_mkdir_with_parents("/downloads", 0755);
+    char *path = g_build_filename("/downloads", base, NULL);
+    for (int n = 2; g_file_test(path, G_FILE_TEST_EXISTS) && n < 1000; n++) {
+        g_free(path);
+        char *dot = strrchr(base, '.');
+        char *alt = dot && dot != base ? g_strdup_printf("%.*s (%d)%s", (int)(dot - base), base, n, dot)
+                                       : g_strdup_printf("%s (%d)", base, n);
+        path = g_build_filename("/downloads", alt, NULL);
+        g_free(alt);
+    }
+    webkit_download_set_destination(dl, path);
+    g_free(path);
+    g_free(base);
+    dl_send(dl, PEOS_WV_DL_STARTED);
+    return TRUE;
+}
+
+static void on_download(WebKitNetworkSession *session, WebKitDownload *dl, gpointer data)
+{
+    (void)session;
+    (void)data;
+    static int32_t next = 1;
+    g_object_set_data(G_OBJECT(dl), "peos-id", GINT_TO_POINTER(next++));
+    g_signal_connect(dl, "decide-destination", G_CALLBACK(on_dl_destination), NULL);
+    g_signal_connect(dl, "received-data", G_CALLBACK(on_dl_received), NULL);
+    g_signal_connect(dl, "finished", G_CALLBACK(on_dl_finished), NULL);
+    g_signal_connect(dl, "failed", G_CALLBACK(on_dl_failed), NULL);
+}
+
+// ---- the app's messages ----
+
+static void new_page(uint32_t id, uint32_t w, uint32_t h)
+{
+    if (!id || page_by_id(id))
+        return;
+    page_t *p = NULL;
+    for (int i = 0; i < PAGES && !p; i++)
+        if (!g_pages[i].id)
+            p = &g_pages[i];
+    if (!p)
+        return;
+    memset(p, 0, sizeof(*p));
+    p->id = id;
+    p->surface_fd = -1;
+    p->web_view = WEBKIT_WEB_VIEW(g_object_new(WEBKIT_TYPE_WEB_VIEW, "display", g_display,
+                                               "network-session", g_session, NULL));
+    p->view = webkit_web_view_get_wpe_view(p->web_view);
+    for (const char *const *n = (const char *const[]){ "uri", "title", "estimated-load-progress", "is-loading", NULL }; *n; n++) {
+        char sig[64];
+        snprintf(sig, sizeof sig, "notify::%s", *n);
+        g_signal_connect(p->web_view, sig, G_CALLBACK(on_notify), NULL);
+    }
+    g_signal_connect(p->web_view, "load-failed", G_CALLBACK(on_load_failed), NULL);
+    g_signal_connect(p->web_view, "create", G_CALLBACK(on_create), NULL);
+    g_signal_connect(p->web_view, "permission-request", G_CALLBACK(on_permission), NULL);
+    g_signal_connect(p->web_view, "web-process-terminated", G_CALLBACK(on_terminated), NULL);
+    g_signal_connect(p->web_view, "mouse-target-changed", G_CALLBACK(on_target), NULL);
+    g_signal_connect(p->web_view, "show-notification", G_CALLBACK(on_notification), NULL);
+    WebKitFindController *find = webkit_web_view_get_find_controller(p->web_view);
+    g_signal_connect(find, "counted-matches", G_CALLBACK(on_counted), p);
+    g_signal_connect(find, "found-text", G_CALLBACK(on_counted), p);
+    g_signal_connect(find, "failed-to-find-text", G_CALLBACK(on_not_found), p);
+    surface_for(p, w, h);
+    if (p->view)
+        wpe_display_peos_resize_view(p->view, (int)p->w, (int)p->h);
+}
+
+static void close_page(page_t *p)
+{
+    if (p->view && g_display)
+        wpe_display_peos_set_input_view(WPE_DISPLAY_PEOS(g_display), NULL);
+    if (p->web_view) {
+        webkit_web_view_try_close(p->web_view);
+        g_object_unref(p->web_view);
+    }
+    if (p->surface)
+        (void)peos_munmap((uint64_t)(uintptr_t)p->surface, p->surface_len);
+    if (p->surface_fd >= 0)
+        (void)peos_fclose((uint64_t)p->surface_fd);
+    memset(p, 0, sizeof(*p));
+}
+
+// ---- the sites' data ----
+
+// What WebKit keeps for origin's site ("https://host[:port]"): its
+// cookies, storage and cache, by the site's name (a domain).
+static void on_fetched(GObject *object, GAsyncResult *result, gpointer data)
+{
+    WebKitWebsiteDataManager *manager = WEBKIT_WEBSITE_DATA_MANAGER(object);
+    char *host = data;
+    GList *all = webkit_website_data_manager_fetch_finish(manager, result, NULL), *gone = NULL;
+    for (GList *l = all; l; l = l->next) {
+        const char *name = webkit_website_data_get_name(l->data);
+        size_t hl = strlen(host), nl = name ? strlen(name) : 0;
+        if (nl && (!strcmp(host, name) || (hl > nl && host[hl - nl - 1] == '.' && !strcmp(host + hl - nl, name))))
+            gone = g_list_prepend(gone, l->data);
+    }
+    if (gone)
+        webkit_website_data_manager_remove(manager, WEBKIT_WEBSITE_DATA_ALL, gone, NULL, NULL, NULL);
+    g_list_free(gone);
+    g_list_free_full(all, (GDestroyNotify)webkit_website_data_unref);
+    g_free(host);
+}
+
+static void forget(const char *origin)
+{
+    WebKitWebsiteDataManager *manager = webkit_network_session_get_website_data_manager(g_session);
+    if (!origin[0]) {
+        webkit_website_data_manager_clear(manager, WEBKIT_WEBSITE_DATA_ALL, 0, NULL, NULL, NULL);
+        return;
+    }
+    GUri *u = g_uri_parse(origin, G_URI_FLAGS_NONE, NULL);
+    if (!u)
+        return;
+    char *host = g_strdup(g_uri_get_host(u));
+    g_uri_unref(u);
+    if (host)
+        webkit_website_data_manager_fetch(manager, WEBKIT_WEBSITE_DATA_ALL, NULL, on_fetched, host);
+}
+
+static void handle(const peos_webview_msg_t *m, const char *text)
+{
+    page_t *p = page_by_id(m->view);
+    switch (m->type) {
+    case PEOS_WV_HELLO:
+        send_msg(PEOS_WV_READY, 0, (int32_t)PEOS_WEBVIEW_ABI, 0, 0, 0, NULL, -1);
+        break;
+    case PEOS_WV_NEW:
+        new_page(m->view, (uint32_t)m->v[0], (uint32_t)m->v[1]);
+        break;
+    case PEOS_WV_CLOSE:
+        if (p)
+            close_page(p);
+        break;
+    case PEOS_WV_INPUT:
+        if (p)
+            wpe_display_peos_set_input_view(WPE_DISPLAY_PEOS(g_display), p->view);
+        break;
+    case PEOS_WV_RESIZE:
+        if (p && m->v[0] > 0 && m->v[1] > 0) {
+            surface_for(p, (uint32_t)m->v[0], (uint32_t)m->v[1]);
+            wpe_display_peos_resize_view(p->view, (int)p->w, (int)p->h);
+        }
+        break;
+    case PEOS_WV_LOAD:
+        if (p && text[0])
+            webkit_web_view_load_uri(p->web_view, text);
+        break;
+    case PEOS_WV_NAV:
+        if (!p)
+            break;
+        switch (m->v[0]) {
+        case PEOS_WV_NAV_BACK:
+            webkit_web_view_go_back(p->web_view);
+            break;
+        case PEOS_WV_NAV_FORWARD:
+            webkit_web_view_go_forward(p->web_view);
+            break;
+        case PEOS_WV_NAV_RELOAD:
+            webkit_web_view_reload(p->web_view);
+            break;
+        case PEOS_WV_NAV_STOP:
+            webkit_web_view_stop_loading(p->web_view);
+            break;
+        default:
+            break;
+        }
+        break;
+    case PEOS_WV_EVENT: {
+        if (!p)
+            break;
+        slui_event_t ev;
+        memset(&ev, 0, sizeof(ev));
+        ev.type = (slui_event_type_t)m->v[0];
+        ev.id = (uint32_t)m->v[1];
+        ev.value = (uint32_t)m->v[2];
+        ev.value2 = (uint32_t)m->v[3];
+        ev.keycode = (uint16_t)((uint32_t)m->v[4] & 0xffffu);
+        ev.mods = (uint16_t)((uint32_t)m->v[4] >> 16);
+        ev.wheel = m->v[5];
+        ev.text = text;
+        ev.text_len = m->text_len;
+        wpe_display_peos_set_input_view(WPE_DISPLAY_PEOS(g_display), p->view);
+        wpe_display_peos_handle_event(WPE_DISPLAY_PEOS(g_display), &ev);
+        break;
+    }
+    case PEOS_WV_FIND: {
+        if (!p)
+            break;
+        WebKitFindController *find = webkit_web_view_get_find_controller(p->web_view);
+        if (m->v[0] & PEOS_WV_FIND_CLOSE)
+            webkit_find_controller_search_finish(find);
+        else if ((m->v[0] & PEOS_WV_FIND_NEXT) && text[0] && !g_strcmp0(webkit_find_controller_get_search_text(find), text))
+            webkit_find_controller_search_next(find);
+        else if ((m->v[0] & PEOS_WV_FIND_PREVIOUS) && text[0] && !g_strcmp0(webkit_find_controller_get_search_text(find), text))
+            webkit_find_controller_search_previous(find);
+        else if (text[0]) {
+            guint32 opts = WEBKIT_FIND_OPTIONS_WRAP_AROUND;
+            if (!(m->v[0] & PEOS_WV_FIND_CASE))
+                opts |= WEBKIT_FIND_OPTIONS_CASE_INSENSITIVE;
+            // the matches come with found-text (a count apart would take
+            // their marks away: WebKit's count unmarks)
+            webkit_find_controller_search(find, text, opts, 1000);
+        } else
+            webkit_find_controller_search_finish(find);
+        break;
+    }
+    case PEOS_WV_ZOOM:
+        if (p && m->v[0] > 0)
+            webkit_web_view_set_zoom_level(p->web_view, m->v[0] / 100.0);
+        break;
+    case PEOS_WV_PDF:
+        // WPE has no printing yet: phase 5, step 4
+        if (p)
+            send_msg(PEOS_WV_PDF_DONE, p->id, 0, 0, 0, 0, NULL, -1);
+        break;
+    case PEOS_WV_PERMISSION: {
+        WebKitPermissionRequest *req = g_hash_table_lookup(g_asks, GINT_TO_POINTER(m->v[0]));
+        if (req) {
+            if (m->v[1])
+                webkit_permission_request_allow(req);
+            else
+                webkit_permission_request_deny(req);
+            g_hash_table_remove(g_asks, GINT_TO_POINTER(m->v[0]));
+        }
+        break;
+    }
+    case PEOS_WV_FORGET:
+        forget(text);
+        break;
+    case PEOS_WV_SET:
+        if (p && m->v[0] == PEOS_WV_SET_USER_AGENT)
+            webkit_settings_set_user_agent(webkit_web_view_get_settings(p->web_view), text[0] ? text : NULL);
+        break;
+    default:
+        break;
+    }
+}
+
+static gboolean on_channel(int fd, GIOCondition cond, gpointer data)
+{
+    (void)fd;
+    (void)cond;
+    (void)data;
+    for (;;) {
+        static uint8_t buf[PEOS_CHANNEL_MSG_MAX + 1];
+        peos_channel_msg_t cm;
+        memset(&cm, 0, sizeof(cm));
+        cm.data = buf;
+        cm.len = PEOS_CHANNEL_MSG_MAX;
+        int64_t r = peos_channel_recv(g_fd, &cm, PEOS_CHANNEL_NONBLOCK);
+        if (r == PEOS_CHANNEL_AGAIN)
+            return G_SOURCE_CONTINUE;
+        if (r < 0)
+            exit(0);   // the app closed the channel: the pages end with it
+        for (uint32_t i = 0; i < cm.nfds; i++)
+            (void)peos_fclose((uint64_t)cm.fds[i].fd);
+        if (cm.len < sizeof(peos_webview_msg_t))
+            continue;
+        peos_webview_msg_t m;
+        memcpy(&m, buf, sizeof(m));
+        uint32_t tl = m.text_len;
+        if (tl > cm.len - sizeof(m))
+            tl = cm.len - (uint32_t)sizeof(m);
+        char text[PEOS_CHANNEL_MSG_MAX];
+        memcpy(text, buf + sizeof(m), tl);
+        text[tl] = '\0';
+        m.text_len = tl;
+        handle(&m, text);
+    }
+}
+
+int webview_main(int argc, char **argv)
+{
+    const char *fd_text = getenv(PEOS_WEBVIEW_FD_ENV);
+    if (!fd_text) {
+        fprintf(stderr, "webview: started by an app (peos_webview_open), with %s\n", PEOS_WEBVIEW_FD_ENV);
+        return 2;
+    }
+    g_fd = strtol(fd_text, NULL, 10);
+    const char *data = argc > 1 && argv[1][0] ? argv[1] : "/tmp/webview";
+    // where the pages' processes find the fonts and the file types (the
+    // engine's own, beside it), and where WebKit keeps its own things:
+    // before WebKit starts them, as they inherit them
+    g_setenv("FONTCONFIG_FILE", "/system/webkit/fonts.conf", FALSE);
+    g_setenv("XDG_DATA_DIRS", "/system/webkit", FALSE);
+    char *cache = g_build_filename(data, "cache", NULL), *conf = g_build_filename(data, "config", NULL);
+    g_setenv("XDG_CACHE_HOME", cache, TRUE);
+    g_setenv("XDG_CONFIG_HOME", conf, TRUE);
+    g_setenv("XDG_DATA_HOME", data, TRUE);
+    g_mkdir_with_parents(data, 0700);
+
+    static const WPEDisplayPeOSHost host = { on_frame, on_cursor, on_copy, on_paste };
+    g_display = wpe_display_peos_new_hosted(&host, NULL);
+    GError *error = NULL;
+    if (!wpe_display_connect(g_display, &error)) {
+        fprintf(stderr, "webview: %s\n", error ? error->message : "no display");
+        return 1;
+    }
+    char *site_data = g_build_filename(data, "data", NULL);
+    g_session = webkit_network_session_new(site_data, cache);
+    g_free(site_data);
+    g_free(cache);
+    g_free(conf);
+    g_signal_connect(g_session, "download-started", G_CALLBACK(on_download), NULL);
+    g_asks = g_hash_table_new_full(NULL, NULL, NULL, g_object_unref);
+
+    g_unix_fd_add((int)g_fd, G_IO_IN | G_IO_HUP, on_channel, NULL);
+    GMainLoop *loop = g_main_loop_new(NULL, FALSE);
+    g_main_loop_run(loop);
+    return 0;
+}
