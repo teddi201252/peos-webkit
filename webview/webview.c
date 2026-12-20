@@ -346,6 +346,44 @@ static void on_not_found(WebKitFindController *find, gpointer data)
     send_msg(PEOS_WV_FOUND, p->id, 0, 0, 0, 0, NULL, -1);
 }
 
+// ---- a page's loads, in the log (with its console: PEOS_WV_SET_CONSOLE) ----
+
+// The resources that failed or answered with an error, and the media's
+// pieces: what a site's player did, to study it.
+static void on_resource_data(GObject *object, GAsyncResult *result, gpointer data)
+{
+    gsize len = 0;
+    guchar *bytes = webkit_web_resource_get_data_finish(WEBKIT_WEB_RESOURCE(object), result, &len, NULL);
+    fprintf(stderr, "webview: load %u %.160s: %zu bytes came\n", GPOINTER_TO_UINT(data), webkit_web_resource_get_uri(WEBKIT_WEB_RESOURCE(object)), (size_t)len);
+    g_free(bytes);
+}
+
+static void on_resource_finished(WebKitWebResource *res, gpointer data)
+{
+    (void)data;
+    WebKitURIResponse *r = webkit_web_resource_get_response(res);
+    guint status = r ? webkit_uri_response_get_status_code(r) : 0;
+    const char *uri = webkit_web_resource_get_uri(res);
+    if (uri && strstr(uri, "videoplayback"))   // what came, not what the answer announced
+        webkit_web_resource_get_data(res, NULL, on_resource_data, GUINT_TO_POINTER(status));
+    else if (status >= 300)
+        fprintf(stderr, "webview: load %u %.200s\n", status, uri ? uri : "");
+}
+
+static void on_resource_failed(WebKitWebResource *res, GError *error, gpointer data)
+{
+    (void)data;
+    fprintf(stderr, "webview: load failed %.200s: %s\n", webkit_web_resource_get_uri(res), error ? error->message : "");
+}
+
+static void on_resource_started(WebKitWebView *web_view, WebKitWebResource *res, WebKitURIRequest *req, gpointer data)
+{
+    (void)web_view;
+    (void)data;
+    g_signal_connect(res, "finished", G_CALLBACK(on_resource_finished), NULL);
+    g_signal_connect(res, "failed", G_CALLBACK(on_resource_failed), NULL);
+}
+
 // ---- downloads ----
 
 static void dl_send(WebKitDownload *dl, int32_t state)
@@ -621,8 +659,11 @@ static void handle(const peos_webview_msg_t *m, const char *text)
         forget(text);
         break;
     case PEOS_WV_SET:
-        if (p && m->v[0] == PEOS_WV_SET_CONSOLE)
+        if (p && m->v[0] == PEOS_WV_SET_CONSOLE) {
             webkit_settings_set_enable_write_console_messages_to_stdout(webkit_web_view_get_settings(p->web_view), text[0] == '1');
+            if (text[0] == '1')   // and its loads that failed (on_resource_started)
+                g_signal_connect(p->web_view, "resource-load-started", G_CALLBACK(on_resource_started), NULL);
+        }
         else if (p && m->v[0] == PEOS_WV_SET_USER_AGENT)
             webkit_settings_set_user_agent(webkit_web_view_get_settings(p->web_view), text[0] ? text : NULL);
         break;

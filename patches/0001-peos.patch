@@ -785,6 +785,37 @@ index 755ca0f4..1b086ade 100644
      ProcessMemoryStatus memoryStatus;
      currentProcessMemoryStatus(memoryStatus);
      return (memoryStatus.resident - memoryStatus.shared);
+diff --git a/Source/WebCore/Modules/fetch/FetchBodySource.cpp b/Source/WebCore/Modules/fetch/FetchBodySource.cpp
+index 9101d5e9..e1be0b15 100644
+--- a/Source/WebCore/Modules/fetch/FetchBodySource.cpp
++++ b/Source/WebCore/Modules/fetch/FetchBodySource.cpp
+@@ -75,6 +75,12 @@ Ref<DOMPromise> FetchBodySource::pull(JSDOMGlobalObject& globalObject, ReadableB
+     auto [promise, deferred] = createPromiseAndWrapper(globalObject);
+     m_isPulling = true;
+     m_pullPromise = WTF::move(deferred);
++    // The data that came while nobody was pulling waits in the body's
++    // consumer: hand it over now, as NonByteSource::doPull does, or it stays
++    // there until the network brings more (PeOS: streamed fetches arrived
++    // late, one piece behind).
++    if (RefPtr bodyOwner = m_bodyOwner.get())
++        bodyOwner->feedStream();
+     return promise;
+ }
+ 
+diff --git a/Source/WebCore/Modules/fetch/FetchResponse.cpp b/Source/WebCore/Modules/fetch/FetchResponse.cpp
+index 0a99994f..ff3eab72 100644
+--- a/Source/WebCore/Modules/fetch/FetchResponse.cpp
++++ b/Source/WebCore/Modules/fetch/FetchResponse.cpp
+@@ -585,7 +585,8 @@ void FetchResponse::cancelStream()
+ 
+ void FetchResponse::feedStream()
+ {
+-    ASSERT(m_readableStreamSource);
++    if (!m_readableStreamSource)   // closed already (a byte stream's pull after the end)
++        return;
+     bool shouldCloseStream = !m_loader;
+ 
+     CheckedRef consumer = body().consumer();
 diff --git a/Source/WebCore/PAL/pal/PlatformWPE.cmake b/Source/WebCore/PAL/pal/PlatformWPE.cmake
 index 3d2bf0ab..818c4e31 100644
 --- a/Source/WebCore/PAL/pal/PlatformWPE.cmake
