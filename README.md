@@ -18,7 +18,10 @@ over HTTPS, the mouse, the keyboard and PeOS's clipboard work, and
 **JavaScriptCore** runs with its interpreter and every JIT (Baseline, DFG,
 FTL, WebAssembly). **The media** go through GStreamer, static, with
 PeOS's sound, microphone and cameras: `<video>`, `<audio>`, MediaSource,
-Web Audio and WebRTC calls. The GPU comes next.
+Web Audio and WebRTC calls. **The GPU**: where there is one (the Intel GPU,
+or virtio-gpu's 3D in a virtual machine), pages are drawn and composited
+with OpenGL ES through Mesa's EGL for PeOS, and WebGL runs on ANGLE over
+it; without one, on the CPU.
 
 It is also meant as an example: how a big C++ program written for Linux
 meets a system that is not POSIX. PeOS has no signals, no `fork`, and never
@@ -60,15 +63,19 @@ small, and listed below.
 - **PeOS's display for the WPE Platform API** (`wpe/peos`): the page is
   the body of the app's Starlight window. The window speaks Starlight's
   protocol (SLUI) on the app's standard input and output, and its pixels
-  are shared memory. The WebProcess draws on the CPU with Skia into a
-  shared bitmap; the display copies only what changed into the window.
+  are shared memory. The WebProcess draws with OpenGL ES (or on the CPU,
+  with no GPU) and reads the frame back into a shared bitmap; the display
+  copies only what changed into the window. Starlight tells the window the
+  screen's size, the pages' `screen.width`.
   Mouse, wheel, keys (the characters from the user's layout), the cursor,
   and Starlight's clipboard become WebKit's events. PeOS copies and pastes
   with Caps+A and Caps+S, in pages too: they reach WebKit's editor as the
   keyboard's Copy and Paste keys, while Ctrl+C and Ctrl+V reach the page
   as plain keys and copy nothing.
-- **No EGL yet**: until PeOS has EGL, the WebProcess makes no EGL display
-  and pages are drawn without compositing.
+- **EGL linked in**: Mesa's EGL for PeOS is part of the program (no
+  `dlopen`): the WebProcess opens a surfaceless display, and ANGLE asks it
+  for its functions directly. Without a GPU there is no EGL display, and
+  acceleration and WebGL are off.
 - **All static**: WebKit's parts are static libraries; GLib's TLS module
   (glib-networking with OpenSSL) is linked in and loaded by the
   NetworkProcess itself.
@@ -101,4 +108,5 @@ Inside PeOS, in QEMU with KVM (December 2026):
   2,654 ms, 4.6 times faster.
 
 The plan goes on with WebKit itself: a WPE backend for PeOS's windows and
-input, then the browser app, the media and the GPU.
+input, then the browser app, the media and the GPU; now the sites that
+matter (YouTube, Discord) on real machines.

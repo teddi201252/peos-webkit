@@ -108,8 +108,7 @@ toolchain() {
         "$ROOT/build/packages/staged-root/" "$m/packages/"
     # Headers WebKit includes from targets that do not link their library
     # (on Linux they are all in /usr/include): Khronos's EGL headers, which
-    # come with the mesa package (PeOS has no EGL yet) and libepoxy's
-    # include; Fontconfig's, which Skia's public headers include in
+    # come with the mesa package, and libepoxy's include; Fontconfig's, which Skia's public headers include in
     # WebCore. Beside libepoxy's own in the copy, a folder every WebKit
     # target sees: no new flag (a new one rebuilds all of WebCore).
     local mi ei fc
@@ -167,8 +166,10 @@ icu_data() {
 # need, whole and in order (pkg-config --static: GLib with GModule, PCRE2,
 # libffi and its gettext; libsoup with nghttp2 and libpsl; libwebp with
 # sharpyuv; Fontconfig and FreeType; glib-networking's TLS module with
-# OpenSSL, which the NetworkProcess loads itself on PeOS). WebKit's pkg-config targets give only
-# the libraries' own names, enough for shared libraries.
+# OpenSSL, which the NetworkProcess loads itself on PeOS; libepoxy, then
+# Mesa's libGL-peos with EGL, where libepoxy finds the OpenGL ES and EGL
+# functions: phase 7). WebKit's pkg-config targets give only the
+# libraries' own names, enough for shared libraries.
 # And GStreamer's (phase 6): its libraries and the plugins gst/plugins.c
 # registers, each a static library with its .pc (lib/gstreamer-1.0).
 PEOS_GST_PLUGINS="coreelements typefindfunctions app playback audioconvert audioresample audiomixer audiorate
@@ -185,7 +186,7 @@ gst_libs() {
 link_tail() {
     local tls
     tls="$(ls "$WK"/mirror/packages/packages/glib-networking/*/lib/gio/modules/libgioopenssl.a)"
-    echo "$(icu_data) $tls $(gst_libs) $("$WK/pkg-config" --libs libsoup-3.0 libwebp libwebpdemux fontconfig freetype2 openssl gio-unix-2.0 gmodule-2.0)"
+    echo "$(icu_data) $tls $(gst_libs) $("$WK/pkg-config" --libs libsoup-3.0 libwebp libwebpdemux fontconfig freetype2 openssl gio-unix-2.0 gmodule-2.0 epoxy peos-gl)"
 }
 
 # Tools WebKit runs on the host while it builds, built for the host:
@@ -226,8 +227,8 @@ jsc() {
 # WebKit whole (PORT=WPE, phase 4): WebCore, WebKit and the WPE Platform
 # API, static; drawn with Skia. The media with GStreamer (phase 6):
 # <video>, <audio>, MediaSource, Web Audio, on the CPU (no GStreamer GL);
-# WebRTC and the capture (getUserMedia). Off: WebCodecs, WebGL and the GPU
-# process (phase 7). Off for PeOS:
+# WebRTC and the capture (getUserMedia). WebGL (phase 7): ANGLE over Mesa's
+# EGL, where there is a GPU. Off: WebCodecs and the GPU process. Off for PeOS:
 # the DRM and Wayland platforms, libwpe's old API, WebDriver, the
 # documentation and GObject introspection, the sandbox (bubblewrap).
 webkit() {
@@ -241,7 +242,7 @@ webkit() {
         -DENABLE_WPE_PLATFORM=ON -DENABLE_WPE_PLATFORM_DRM=OFF -DENABLE_WPE_PLATFORM_WAYLAND=OFF
         -DENABLE_WPE_PLATFORM_HEADLESS=ON -DENABLE_WPE_PLATFORM_PEOS=ON -DENABLE_WPE_LEGACY_API=OFF -DENABLE_WPE_QT_API=OFF
         -DENABLE_VIDEO=ON -DENABLE_WEB_AUDIO=ON -DENABLE_MEDIA_SOURCE=ON -DENABLE_MEDIA_STREAM=ON
-        -DENABLE_MEDIA_RECORDER=OFF -DENABLE_WEB_RTC=ON -DENABLE_WEB_CODECS=OFF -DENABLE_ENCRYPTED_MEDIA=OFF -DENABLE_WEBGL=OFF -DENABLE_GPU_PROCESS=OFF
+        -DENABLE_MEDIA_RECORDER=OFF -DENABLE_WEB_RTC=ON -DENABLE_WEB_CODECS=OFF -DENABLE_ENCRYPTED_MEDIA=OFF -DENABLE_WEBGL=ON -DENABLE_GPU_PROCESS=OFF
         -DENABLE_WEBDRIVER=OFF -DENABLE_SPELLCHECK=OFF -DENABLE_SPEECH_SYNTHESIS=OFF -DENABLE_GAMEPAD=OFF
         -DENABLE_BUBBLEWRAP_SANDBOX=OFF -DENABLE_MINIBROWSER=OFF -DENABLE_API_TESTS=OFF -DENABLE_LAYOUT_TESTS=OFF
         -DUSE_ATK=OFF -DUSE_FLITE=OFF -DUSE_GBM=OFF -DUSE_LIBDRM=OFF -DUSE_LIBBACKTRACE=OFF -DUSE_LIBHYPHEN=OFF

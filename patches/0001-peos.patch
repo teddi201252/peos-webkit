@@ -152,6 +152,130 @@ index 683bc60a..8b9eb9af 100644
  static void NODELETE disableAllSignalHandlerBasedOptions()
  {
      Options::usePollingTraps() = true;
+diff --git a/Source/ThirdParty/ANGLE/src/common/SimpleMutex.h b/Source/ThirdParty/ANGLE/src/common/SimpleMutex.h
+index 7d08e8aa..4c979e6e 100644
+--- a/Source/ThirdParty/ANGLE/src/common/SimpleMutex.h
++++ b/Source/ThirdParty/ANGLE/src/common/SimpleMutex.h
+@@ -33,8 +33,9 @@
+ //
+ // There is no TSAN support for futex currently, so it is disabled in that case
+ #if !defined(ANGLE_WITH_TSAN)
+-#    if defined(ANGLE_PLATFORM_LINUX) || defined(ANGLE_PLATFORM_ANDROID)
+-// Linux has had futexes for a very long time.  Assume support.
++#    if (defined(ANGLE_PLATFORM_LINUX) || defined(ANGLE_PLATFORM_ANDROID)) && !defined(__peos__)
++// Linux has had futexes for a very long time.  Assume support. (PeOS has
++// no futex: the mutex on std::mutex, below.)
+ #        define ANGLE_USE_FUTEX 1
+ #    elif defined(ANGLE_PLATFORM_WINDOWS) && !defined(ANGLE_ENABLE_WINDOWS_UWP) && \
+         !defined(ANGLE_WINDOWS_NO_FUTEX)
+diff --git a/Source/ThirdParty/ANGLE/src/common/log_utils.h b/Source/ThirdParty/ANGLE/src/common/log_utils.h
+index 57b41c48..94e95dee 100644
+--- a/Source/ThirdParty/ANGLE/src/common/log_utils.h
++++ b/Source/ThirdParty/ANGLE/src/common/log_utils.h
+@@ -136,10 +136,12 @@ class FmtHexHelper
+         return FmtHexAutoSized(os, fmt.mValue, fmt.mPrefix, "0x", '0');
+     }
+ 
++#if !defined(__peos__)  // PeOS's C++ library has no wide streams
+     friend std::wostream &operator<<(std::wostream &wos, const FmtHexHelper &fmt)
+     {
+         return FmtHexAutoSized(wos, fmt.mValue, fmt.mPrefix, L"0x", L'0');
+     }
++#endif
+ };
+ 
+ }  // namespace priv
+diff --git a/Source/ThirdParty/ANGLE/src/common/platform.h b/Source/ThirdParty/ANGLE/src/common/platform.h
+index cae59a19..68699701 100644
+--- a/Source/ThirdParty/ANGLE/src/common/platform.h
++++ b/Source/ThirdParty/ANGLE/src/common/platform.h
+@@ -25,7 +25,9 @@
+ #    define ANGLE_PLATFORM_POSIX 1
+ #elif defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__) ||              \
+     defined(__DragonFly__) || defined(__sun) || defined(__GLIBC__) || defined(__GNU__) || \
+-    defined(__QNX__) || defined(__Fuchsia__) || defined(__HAIKU__)
++    defined(__QNX__) || defined(__Fuchsia__) || defined(__HAIKU__) || defined(__peos__)
++// PeOS (__peos__): its POSIX names come from libpeos-compat (WebKit's WebGL,
++// docs/webkit-port-plan.md in PeOS, phase 7)
+ #    define ANGLE_PLATFORM_POSIX 1
+ #else
+ #    error Unsupported platform.
+diff --git a/Source/ThirdParty/ANGLE/src/common/system_utils_linux.cpp b/Source/ThirdParty/ANGLE/src/common/system_utils_linux.cpp
+index 8ff57557..de08d882 100644
+--- a/Source/ThirdParty/ANGLE/src/common/system_utils_linux.cpp
++++ b/Source/ThirdParty/ANGLE/src/common/system_utils_linux.cpp
+@@ -48,6 +48,11 @@ const char *GetSharedLibraryExtension()
+     return "so";
+ }
+ 
++#if defined(__peos__)
++// PeOS's monotonic clock is the only one (the TSC): no "raw" one apart
++#    define CLOCK_MONOTONIC_RAW CLOCK_MONOTONIC
++#endif
++
+ double GetCurrentSystemTime()
+ {
+     struct timespec currentTime;
+diff --git a/Source/ThirdParty/ANGLE/src/common/system_utils_posix.cpp b/Source/ThirdParty/ANGLE/src/common/system_utils_posix.cpp
+index 7b0b868e..54be5fbb 100644
+--- a/Source/ThirdParty/ANGLE/src/common/system_utils_posix.cpp
++++ b/Source/ThirdParty/ANGLE/src/common/system_utils_posix.cpp
+@@ -420,6 +420,13 @@ class PosixPageFaultHandler : public PageFaultHandler
+     struct sigaction mDefaultSegvAction = {};
+ };
+ 
++#if defined(__peos__) && !defined(SEGV_MAPERR)
++// PeOS sends no signals (a fault ends the program): the handler never
++// runs, it only needs the names
++#    define SEGV_MAPERR 1
++#    define SEGV_ACCERR 2
++#endif
++
+ PosixPageFaultHandler *gPosixPageFaultHandler = nullptr;
+ void SegfaultHandlerFunction(int sig, siginfo_t *info, void *unused)
+ {
+diff --git a/Source/ThirdParty/ANGLE/src/libANGLE/renderer/gl/egl/FunctionsEGLDL.cpp b/Source/ThirdParty/ANGLE/src/libANGLE/renderer/gl/egl/FunctionsEGLDL.cpp
+index ddf84552..c164d7b6 100644
+--- a/Source/ThirdParty/ANGLE/src/libANGLE/renderer/gl/egl/FunctionsEGLDL.cpp
++++ b/Source/ThirdParty/ANGLE/src/libANGLE/renderer/gl/egl/FunctionsEGLDL.cpp
+@@ -10,6 +10,14 @@
+ 
+ #include <dlfcn.h>
+ 
++#if defined(__peos__)
++// PeOS's programs are static (docs/webkit-port-plan.md, phase 7): Mesa's
++// EGL is linked in, nothing to dlopen. peos_egl_get_proc_address (Mesa's
++// peos_gl.h) gives EGL's functions and every GL one by their own names,
++// which ANGLE's own (prefixed) entry points do not take.
++extern "C" void *peos_egl_get_proc_address(const char *name);
++#endif
++
+ namespace rx
+ {
+ namespace
+@@ -33,6 +41,12 @@ egl::Error FunctionsEGLDL::initialize(EGLAttrib platformType,
+                                       const char *libName,
+                                       void *eglHandle)
+ {
++#if defined(__peos__)
++    (void)libName;
++    (void)eglHandle;
++    mGetProcAddressPtr = reinterpret_cast<PFNEGLGETPROCADDRESSPROC>(peos_egl_get_proc_address);
++    return FunctionsEGL::initialize(platformType, nativeDisplay);
++#endif
+ 
+     if (eglHandle)
+     {
+@@ -64,6 +78,9 @@ egl::Error FunctionsEGLDL::initialize(EGLAttrib platformType,
+ 
+ void *FunctionsEGLDL::getProcAddress(const char *name) const
+ {
++#if defined(__peos__)
++    return peos_egl_get_proc_address(name);
++#endif
+     void *f = reinterpret_cast<void *>(mGetProcAddressPtr(name));
+     if (f)
+     {
 diff --git a/Source/ThirdParty/skia/include/private/SkFeatures.h b/Source/ThirdParty/skia/include/private/SkFeatures.h
 index 9ea8063a..3c2d7037 100644
 --- a/Source/ThirdParty/skia/include/private/SkFeatures.h
@@ -827,7 +951,7 @@ index 3d2bf0ab..818c4e31 100644
 -list(APPEND PAL_LIBRARIES GLib::GLib)
 +list(APPEND PAL_LIBRARIES GLib::GLib LibGcrypt::LibGcrypt Tasn1::Tasn1)
 diff --git a/Source/WebCore/dom/Document.cpp b/Source/WebCore/dom/Document.cpp
-index c27d8d47..88f46dbf 100644
+index c27d8d47..e8712080 100644
 --- a/Source/WebCore/dom/Document.cpp
 +++ b/Source/WebCore/dom/Document.cpp
 @@ -12268,6 +12268,16 @@ RefPtr<ViewTransition> Document::startViewTransition(StartViewTransitionCallback
@@ -835,7 +959,7 @@ index c27d8d47..88f46dbf 100644
      }
  
 +#if OS(PEOS)
-+    // PeOS draws the pages on the CPU, without compositing, for now
++    // Without a GPU PeOS draws the pages on the CPU, without compositing
 +    // (docs/webkit-port-plan.md, phase 7): a view transition wants layers.
 +    // Skipped, as the specification allows: the update callback still runs.
 +    if (!settings().acceleratedCompositingEnabled()) {
@@ -847,6 +971,31 @@ index c27d8d47..88f46dbf 100644
      if (RefPtr activeViewTransition = m_activeViewTransition)
          activeViewTransition->skipViewTransition(Exception { ExceptionCode::AbortError, "Old view transition aborted by new view transition."_s });
  
+diff --git a/Source/WebCore/page/NavigatorBase.cpp b/Source/WebCore/page/NavigatorBase.cpp
+index 93a8e71c..5265060d 100644
+--- a/Source/WebCore/page/NavigatorBase.cpp
++++ b/Source/WebCore/page/NavigatorBase.cpp
+@@ -46,7 +46,7 @@
+ #include <wtf/text/MakeString.h>
+ #include <wtf/text/WTFString.h>
+ 
+-#if OS(LINUX)
++#if OS(LINUX) || OS(PEOS)
+ #include "sys/utsname.h"
+ #include <wtf/StdLibExtras.h>
+ #endif
+@@ -96,7 +96,10 @@ String NavigatorBase::appVersion() const
+ 
+ String NavigatorBase::platform() const
+ {
+-#if OS(LINUX)
++    // PeOS as Linux: the system's name and its processor from uname
++    // ("PeOS x86_64"); before, an empty string (docs/webkit-port-plan.md
++    // in PeOS, question 7)
++#if OS(LINUX) || OS(PEOS)
+     static NeverDestroyed<String> platformName = [] {
+         struct utsname osname;
+         return uname(&osname) >= 0 ? makeString(unsafeSpan(osname.sysname), " "_s, unsafeSpan(osname.machine)) : emptyString();
 diff --git a/Source/WebCore/platform/graphics/gstreamer/MediaPlayerPrivateGStreamer.cpp b/Source/WebCore/platform/graphics/gstreamer/MediaPlayerPrivateGStreamer.cpp
 index f8661f7f..46127d49 100644
 --- a/Source/WebCore/platform/graphics/gstreamer/MediaPlayerPrivateGStreamer.cpp
@@ -906,19 +1055,63 @@ index 7ca61370..e2a8762a 100644
          list(APPEND WebKit_PRIVATE_LIBRARIES WPEPlatformWayland)
          if (_old_cmake_swift_needs_explicit_objects)
 diff --git a/Source/WebKit/UIProcess/API/glib/WebKitSettings.cpp b/Source/WebKit/UIProcess/API/glib/WebKitSettings.cpp
-index 298508fc..f6949763 100644
+index 298508fc..1d476f08 100644
 --- a/Source/WebKit/UIProcess/API/glib/WebKitSettings.cpp
 +++ b/Source/WebKit/UIProcess/API/glib/WebKitSettings.cpp
-@@ -209,6 +209,14 @@ static void webKitSettingsConstructed(GObject* object)
+@@ -47,6 +47,10 @@
+ #include <wtf/glib/WTFGType.h>
+ #include <wtf/text/CStringView.h>
+ 
++#if OS(PEOS)
++#include <peos/peos.h>
++#endif
++
+ #if PLATFORM(GTK)
+ #include "HardwareAccelerationManager.h"
+ #endif
+@@ -202,6 +206,24 @@ static void webKitSettingsDispose(GObject* object)
+     G_OBJECT_CLASS(webkit_settings_parent_class)->dispose(object);
+ }
+ 
++#if OS(PEOS)
++// Is there a GPU this process may draw with? Asked once: a GPU object
++// opened (it needs "gpu"), what it is, closed.
++static bool peosHasGPU()
++{
++    static const bool hasGPU = [] {
++        int64_t gpu = peos_gpu_open();
++        if (gpu < 0)
++            return false;
++        peos_gpu_info_t info { };
++        bool known = !peos_gpu_info(gpu, &info) && (info.kind == PEOS_GPU_KIND_INTEL || info.kind == PEOS_GPU_KIND_VIRTIO);
++        peos_fclose(static_cast<uint64_t>(gpu));
++        return known;
++    }();
++    return hasGPU;
++}
++#endif
++
+ static void webKitSettingsConstructed(GObject* object)
+ {
+     G_OBJECT_CLASS(webkit_settings_parent_class)->constructed(object);
+@@ -209,6 +231,22 @@ static void webKitSettingsConstructed(GObject* object)
      WebKitSettings* settings = WEBKIT_SETTINGS(object);
      [[maybe_unused]] RefPtr prefs = settings->priv->preferences.get();
  
 +#if OS(PEOS)
-+    // PeOS has no EGL yet (docs/webkit-port-plan.md, phase 7): pages are
-+    // drawn on the CPU (Skia), not composited, into shared memory.
-+    prefs->setHardwareAccelerationEnabled(false);
-+    prefs->setAcceleratedCompositingEnabled(false);
-+    prefs->setForceCompositingMode(false);
++    // With a GPU (the Intel GPU, or virtio-gpu's 3D in a virtual machine)
++    // the pages are drawn and composited with OpenGL ES, Mesa's EGL on
++    // PeOS (docs/webkit-port-plan.md, phase 7): effects and video off the
++    // page's main thread. Without one (or without the "gpu" capability), on
++    // the CPU (Skia), not composited, into shared memory.
++    if (!peosHasGPU()) {
++        prefs->setHardwareAccelerationEnabled(false);
++        prefs->setAcceleratedCompositingEnabled(false);
++        prefs->setForceCompositingMode(false);
++        // WebGL wants EGL in the WebProcess, which is not there without a
++        // GPU: a page sees no WebGL (getContext answers null).
++        prefs->setWebGLEnabled(false);
++    }
 +#endif
 +
      // FIXME: Expose API for MediaSession when the feature is officially non-experimental.
@@ -1038,10 +1231,10 @@ index 00000000..bebbfdd4
 +)
 diff --git a/Source/WebKit/WPEPlatform/wpe/peos/WPEDisplayPeOS.cpp b/Source/WebKit/WPEPlatform/wpe/peos/WPEDisplayPeOS.cpp
 new file mode 100755
-index 00000000..13a5f2cd
+index 00000000..67f6e159
 --- /dev/null
 +++ b/Source/WebKit/WPEPlatform/wpe/peos/WPEDisplayPeOS.cpp
-@@ -0,0 +1,802 @@
+@@ -0,0 +1,859 @@
 +/*
 + * Copyright (C) 2026 PeOS
 + *
@@ -1313,6 +1506,9 @@ index 00000000..13a5f2cd
 +    guint32 pendingTime;
 +    guint pendingTimer; // sends the key if no character came (a shortcut)
 +    guint keyvalDown[0x100]; // what each key was called when pressed
++    // the screen Starlight said the window is on (SLUI_EVENT_SCREEN): its
++    // size, what a page reads as screen.width; none before Starlight said
++    GRefPtr<WPEScreen> screen;
 +};
 +WEBKIT_DEFINE_FINAL_TYPE_WITH_CODE(WPEDisplayPeOS, wpe_display_peos, WPE_TYPE_DISPLAY, WPEDisplay,
 +    wpeEnsureExtensionPointsRegistered();
@@ -1486,6 +1682,47 @@ index 00000000..13a5f2cd
 +    }
 +}
 +
++// ---- the screen: only its size (SLUI SDK 1.0.39), in the window's pixels ----
++
++#define WPE_TYPE_SCREEN_PEOS (wpe_screen_peos_get_type())
++G_DECLARE_FINAL_TYPE(WPEScreenPeOS, wpe_screen_peos, WPE, SCREEN_PEOS, WPEScreen)
++
++struct _WPEScreenPeOSPrivate {
++};
++WEBKIT_DEFINE_FINAL_TYPE(WPEScreenPeOS, wpe_screen_peos, WPE_TYPE_SCREEN, WPEScreen)
++
++static void wpe_screen_peos_class_init(WPEScreenPeOSClass*)
++{
++}
++
++static void setScreenSize(WPEDisplayPeOS* display, uint32_t width, uint32_t height)
++{
++    auto* priv = display->priv;
++    if (!width || !height)
++        return;
++    bool added = !priv->screen;
++    if (added)
++        priv->screen = adoptGRef(WPE_SCREEN(g_object_new(WPE_TYPE_SCREEN_PEOS, "id", 1, nullptr)));
++    wpe_screen_set_size(priv->screen.get(), static_cast<int>(width), static_cast<int>(height));
++    // its size in millimetres at 96 pixels an inch: PeOS does not know the
++    // panel's own (WebKit makes the dots an inch of it)
++    wpe_screen_set_physical_size(priv->screen.get(), static_cast<int>(width * 254 / 960), static_cast<int>(height * 254 / 960));
++    wpe_screen_set_scale(priv->screen.get(), 1);
++    wpe_screen_set_refresh_rate(priv->screen.get(), 60000);
++    if (added) {
++        wpe_display_screen_added(WPE_DISPLAY(display), priv->screen.get());
++        if (priv->view) {
++            if (auto* toplevel = wpe_view_get_toplevel(priv->view))
++                wpe_toplevel_screen_changed(toplevel);
++        }
++    }
++}
++
++WPEScreen* wpeDisplayPeOSScreen(WPEDisplayPeOS* display)
++{
++    return display->priv->screen.get();
++}
++
 +static void handleEvent(WPEDisplayPeOS* display, const slui_event_t& ev)
 +{
 +    auto* priv = display->priv;
@@ -1503,6 +1740,9 @@ index 00000000..13a5f2cd
 +    }
 +    flushPendingKey(display);
 +    switch (ev.type) {
++    case SLUI_EVENT_SCREEN:
++        setScreenSize(display, ev.value, ev.value2);
++        break;
 +    case SLUI_EVENT_RESIZE:
 +        layout(display);
 +        break;
@@ -1671,6 +1911,7 @@ index 00000000..13a5f2cd
 +    }
 +    priv->keymap = nullptr;
 +    priv->clipboard = nullptr;
++    priv->screen = nullptr;
 +    G_OBJECT_CLASS(wpe_display_peos_parent_class)->dispose(object);
 +}
 +
@@ -1690,8 +1931,11 @@ index 00000000..13a5f2cd
 +
 +static gpointer wpeDisplayPeOSGetEGLDisplay(WPEDisplay*, GError** error)
 +{
-+    // the page is drawn on the CPU (Skia) for now: OpenGL is phase 7
-+    g_set_error_literal(error, WPE_EGL_ERROR, WPE_EGL_ERROR_NOT_AVAILABLE, "PeOS has no EGL yet");
++    // The UIProcess draws nothing with OpenGL: the WebProcess draws the
++    // pages (with OpenGL ES where there is a GPU, docs/webkit-port-plan.md
++    // phase 7) and sends them in shared memory, which the view copies into
++    // the window. No DMA-BUF on PeOS, so no EGL display here.
++    g_set_error_literal(error, WPE_EGL_ERROR, WPE_EGL_ERROR_NOT_AVAILABLE, "PeOS's windows take pixels in shared memory, not EGL images");
 +    return nullptr;
 +}
 +
@@ -1723,6 +1967,12 @@ index 00000000..13a5f2cd
 +    displayClass->get_egl_display = wpeDisplayPeOSGetEGLDisplay;
 +    displayClass->get_keymap = wpeDisplayPeOSGetKeymap;
 +    displayClass->get_clipboard = wpeDisplayPeOSGetClipboard;
++    displayClass->get_n_screens = [](WPEDisplay* display) -> guint {
++        return WPE_DISPLAY_PEOS(display)->priv->screen ? 1 : 0;
++    };
++    displayClass->get_screen = [](WPEDisplay* display, guint index) -> WPEScreen* {
++        return index ? nullptr : WPE_DISPLAY_PEOS(display)->priv->screen.get();
++    };
 +}
 +
 +void wpeDisplayPeOSSetView(WPEDisplayPeOS* display, WPEView* view)
@@ -1940,10 +2190,10 @@ index 00000000..04cf7dbb
 +#endif /* WPEDisplayPeOS_h */
 diff --git a/Source/WebKit/WPEPlatform/wpe/peos/WPEPeOSPrivate.h b/Source/WebKit/WPEPlatform/wpe/peos/WPEPeOSPrivate.h
 new file mode 100755
-index 00000000..0fb1a85a
+index 00000000..61d46bd4
 --- /dev/null
 +++ b/Source/WebKit/WPEPlatform/wpe/peos/WPEPeOSPrivate.h
-@@ -0,0 +1,50 @@
+@@ -0,0 +1,52 @@
 +/*
 + * Copyright (C) 2026 PeOS
 + *
@@ -1984,6 +2234,8 @@ index 00000000..0fb1a85a
 +uint32_t* wpeDisplayPeOSPixels(WPEDisplayPeOS*, uint32_t* width, uint32_t* height, uint32_t* pitch);
 +// The pixels changed there: Starlight shows them.
 +void wpeDisplayPeOSDamage(WPEDisplayPeOS*, uint32_t x, uint32_t y, uint32_t width, uint32_t height);
++// The screen Starlight said (SLUI_EVENT_SCREEN), nullptr before.
++WPEScreen* wpeDisplayPeOSScreen(WPEDisplayPeOS*);
 +// The pointer Starlight shows over the page, from a CSS cursor's name.
 +void wpeDisplayPeOSSetCursor(WPEDisplayPeOS*, WPEView*, const char* name);
 +// Hosted (wpe_display_peos_new_hosted): the frame goes to the host. True
@@ -1996,10 +2248,10 @@ index 00000000..0fb1a85a
 +void wpeViewPeOSRedraw(WPEViewPeOS*);
 diff --git a/Source/WebKit/WPEPlatform/wpe/peos/WPEToplevelPeOS.cpp b/Source/WebKit/WPEPlatform/wpe/peos/WPEToplevelPeOS.cpp
 new file mode 100755
-index 00000000..2378f9be
+index 00000000..1f64badf
 --- /dev/null
 +++ b/Source/WebKit/WPEPlatform/wpe/peos/WPEToplevelPeOS.cpp
-@@ -0,0 +1,55 @@
+@@ -0,0 +1,62 @@
 +/*
 + * Copyright (C) 2026 PeOS
 + *
@@ -2030,6 +2282,8 @@ index 00000000..2378f9be
 +#include "config.h"
 +#include "WPEToplevelPeOS.h"
 +
++#include "WPEPeOSPrivate.h"
++
 +#include <wtf/glib/WTFGType.h>
 +
 +struct _WPEToplevelPeOSPrivate {
@@ -2054,6 +2308,11 @@ index 00000000..2378f9be
 +
 +    WPEToplevelClass* toplevelClass = WPE_TOPLEVEL_CLASS(toplevelPeOSClass);
 +    toplevelClass->resize = wpeToplevelPeOSResize;
++    // the screen of the display (one): what a page reads as screen.width
++    toplevelClass->get_screen = [](WPEToplevel* toplevel) -> WPEScreen* {
++        auto* display = wpe_toplevel_get_display(toplevel);
++        return display ? wpeDisplayPeOSScreen(WPE_DISPLAY_PEOS(display)) : nullptr;
++    };
 +}
 diff --git a/Source/WebKit/WPEPlatform/wpe/peos/WPEToplevelPeOS.h b/Source/WebKit/WPEPlatform/wpe/peos/WPEToplevelPeOS.h
 new file mode 100755
@@ -2474,18 +2733,57 @@ index ed7d0527..905da5ed 100644
          int mapKey = modifiers << 16 | event.keyCode();
          return mapKey ? keyDownCommandsMap.get().get(mapKey) : nullptr;
      }
+diff --git a/Source/WebKit/WebProcess/WebPage/CoordinatedGraphics/AcceleratedSurface.cpp b/Source/WebKit/WebProcess/WebPage/CoordinatedGraphics/AcceleratedSurface.cpp
+index 9220be1e..22bc4fc7 100644
+--- a/Source/WebKit/WebProcess/WebPage/CoordinatedGraphics/AcceleratedSurface.cpp
++++ b/Source/WebKit/WebProcess/WebPage/CoordinatedGraphics/AcceleratedSurface.cpp
+@@ -430,6 +430,20 @@ AcceleratedSurface::RenderTargetSHMImage::RenderTargetSHMImage(AcceleratedSurfac
+     else if (m_surface->useSkia())
+         m_skiaSurface = m_bitmap->createSurface();
+ 
++#if OS(PEOS)
++    // Which way the pages are drawn, said once in the log
++    // (docs/webkit-port-plan.md, phase 7): with OpenGL ES (the GPU's
++    // renderer) or on the CPU; the frames go to the UIProcess in shared memory.
++    static bool said;
++    if (!said) {
++        said = true;
++        if (m_surface->usesGL())
++            WTFLogAlways("webkit: pages drawn with OpenGL ES on %s, frames in shared memory", reinterpret_cast<const char*>(glGetString(GL_RENDERER)));
++        else
++            WTFLogAlways("webkit: pages drawn on the CPU, frames in shared memory");
++    }
++#endif
++
+     WebProcess::singleton().parentProcessConnection()->send(Messages::AcceleratedBackingStore::DidCreateSHMBuffer(m_id, WTF::move(bitmapHandle)), m_surface->surfaceID());
+ }
+ 
 diff --git a/Source/WebKit/WebProcess/glib/WebProcessGLib.cpp b/Source/WebKit/WebProcess/glib/WebProcessGLib.cpp
-index 85bc7f23..ed6ca46f 100644
+index 85bc7f23..feabf679 100644
 --- a/Source/WebKit/WebProcess/glib/WebProcessGLib.cpp
 +++ b/Source/WebKit/WebProcess/glib/WebProcessGLib.cpp
-@@ -149,6 +149,12 @@ void WebProcess::initializePlatformDisplayIfNeeded() const
+@@ -65,6 +65,10 @@
+ #if PLATFORM(GTK) || PLATFORM(WPE)
+ #include <WebCore/PlatformDisplayGBM.h>
+ #include <WebCore/PlatformDisplaySurfaceless.h>
++
++#if OS(PEOS)
++#include <epoxy/egl.h>
++#endif
+ #endif
+ 
+ #if OS(ANDROID)
+@@ -149,6 +153,15 @@ void WebProcess::initializePlatformDisplayIfNeeded() const
      if (PlatformDisplay::sharedDisplayIfExists())
          return;
  
 +#if OS(PEOS)
-+    // No EGL on PeOS yet (phase 7): libepoxy would stop the process looking
-+    // for libEGL.so. Pages are drawn on the CPU with no display.
-+    return;
++    // Mesa's EGL on PeOS answers only where there is a GPU this process may
++    // draw with (docs/webkit-port-plan.md, phase 7). Without one the pages
++    // are drawn on the CPU with no display: WebKitSettings turned
++    // acceleration off in the UIProcess for the same reason.
++    if (!eglInitialize(eglGetDisplay(EGL_DEFAULT_DISPLAY), nullptr, nullptr))
++        return;
 +#endif
 +
  #if USE(GBM)

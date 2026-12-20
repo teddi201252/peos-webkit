@@ -18,6 +18,7 @@
 #include <wpe/peos/wpe-peos.h>
 
 #include <peos/peos.h>
+#include <peos/tz.h>
 #include <peos/webview.h>
 
 #define PAGES 64
@@ -380,6 +381,7 @@ static void on_resource_started(WebKitWebView *web_view, WebKitWebResource *res,
 {
     (void)web_view;
     (void)data;
+    (void)req;
     g_signal_connect(res, "finished", G_CALLBACK(on_resource_finished), NULL);
     g_signal_connect(res, "failed", G_CALLBACK(on_resource_failed), NULL);
 }
@@ -597,6 +599,17 @@ static void handle(const peos_webview_msg_t *m, const char *text)
         }
         break;
     case PEOS_WV_EVENT: {
+        if (m->v[0] == SLUI_EVENT_SCREEN) {
+            // the screen's size (SLUI SDK 1.0.39): the display's, no page's,
+            // and no page takes the input for it
+            slui_event_t ev;
+            memset(&ev, 0, sizeof(ev));
+            ev.type = SLUI_EVENT_SCREEN;
+            ev.value = (uint32_t)m->v[2];
+            ev.value2 = (uint32_t)m->v[3];
+            wpe_display_peos_handle_event(WPE_DISPLAY_PEOS(g_display), &ev);
+            break;
+        }
         if (!p)
             break;
         slui_event_t ev;
@@ -661,8 +674,21 @@ static void handle(const peos_webview_msg_t *m, const char *text)
     case PEOS_WV_SET:
         if (p && m->v[0] == PEOS_WV_SET_CONSOLE) {
             webkit_settings_set_enable_write_console_messages_to_stdout(webkit_web_view_get_settings(p->web_view), text[0] == '1');
-            if (text[0] == '1')   // and its loads that failed (on_resource_started)
+            if (text[0] == '1') {
+                // and its loads that failed (on_resource_started)
                 g_signal_connect(p->web_view, "resource-load-started", G_CALLBACK(on_resource_started), NULL);
+                // A probe for the surveys (make webkit-site WKSITE_FILES): a
+                // script run in every frame of the page, when the image has one.
+                gchar *probe = NULL;
+                if (g_file_get_contents("/system/webkit/probe.js", &probe, NULL, NULL)) {
+                    WebKitUserScript *us = webkit_user_script_new(probe, WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES,
+                                                                  WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START, NULL, NULL);
+                    webkit_user_content_manager_add_script(webkit_web_view_get_user_content_manager(p->web_view), us);
+                    webkit_user_script_unref(us);
+                    g_free(probe);
+                    fprintf(stderr, "webview: probe.js in every frame\n");
+                }
+            }
         }
         else if (p && m->v[0] == PEOS_WV_SET_USER_AGENT)
             webkit_settings_set_user_agent(webkit_web_view_get_settings(p->web_view), text[0] ? text : NULL);
@@ -705,6 +731,65 @@ static gboolean on_channel(int fd, GIOCondition cond, gpointer data)
     }
 }
 
+// The time zone the user chose in Settings ("timezone=" in Starlight's
+// settings.cfg; none: PeOS's default, as libpeos's localtime), as TZ for
+// WebKit: JavaScript's dates and Intl ask ICU, which reads TZ, not PeOS's
+// setting; the pages' processes inherit it. A page saw UTC before
+// (docs/webkit-port-plan.md, question 7). Read once: a change in Settings
+// is seen by the next web view.
+static void set_time_zone(void)
+{
+    if (getenv("TZ"))
+        return;
+    gchar *cfg = NULL;
+    const char *zone = PEOS_TZ_DEFAULT;
+    gchar *found = NULL;
+    if (g_file_get_contents("/starlight/config/settings.cfg", &cfg, NULL, NULL)) {
+        for (char *line = cfg; line && *line;) {
+            char *next = strchr(line, '\n');
+            if (next)
+                *next++ = '\0';
+            if (!strncmp(line, "timezone=", 9)) {
+                found = g_strstrip(g_strdup(line + 9));
+                break;
+            }
+            line = next;
+        }
+    }
+    // a name PeOS knows (peos_tz_find gives 0, UTC, for any other)
+    if (found && (peos_tz_find(found) || !strcmp(found, peos_tz_list[0].name)))
+        zone = found;
+    g_setenv("TZ", zone, TRUE);
+    g_free(found);
+    g_free(cfg);
+}
+
+// The test images' environment (make webkit-site WKSITE_FILES=<file>:
+// system/webkit/test.env): its NAME=value lines before WebKit starts, which
+// its processes inherit, such as JSC's options (JSC_useJIT=false: the
+// interpreter alone, docs/webkit-port-plan.md question 7). No image of the
+// system has the file.
+static void set_test_environment(void)
+{
+    gchar *env = NULL;
+    if (!g_file_get_contents("/system/webkit/test.env", &env, NULL, NULL))
+        return;
+    for (char *line = env; line && *line;) {
+        char *next = strchr(line, '\n');
+        if (next)
+            *next++ = '\0';
+        g_strstrip(line);
+        char *eq = strchr(line, '=');
+        if (line[0] != '#' && eq && eq != line) {
+            *eq = '\0';
+            g_setenv(line, eq + 1, TRUE);
+            fprintf(stderr, "webview: test environment %s=%s\n", line, eq + 1);
+        }
+        line = next;
+    }
+    g_free(env);
+}
+
 int webview_main(int argc, char **argv)
 {
     const char *fd_text = getenv(PEOS_WEBVIEW_FD_ENV);
@@ -726,6 +811,8 @@ int webview_main(int argc, char **argv)
     // the pages' processes' output: the app's errors, as webview's (the
     // pages' console with PEOS_WV_SET_CONSOLE)
     g_setenv("PEOS_WEBKIT_STDOUT", "1", TRUE);
+    set_time_zone();
+    set_test_environment();
     // where the media being played are kept (WebKit's default is /var/tmp)
     char *media = g_build_filename(cache, "media", NULL);
     g_mkdir_with_parents(media, 0700);
