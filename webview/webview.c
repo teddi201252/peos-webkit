@@ -274,7 +274,7 @@ static gboolean on_permission(WebKitWebView *web_view, WebKitPermissionRequest *
 {
     (void)data;
     page_t *p = page_by_web_view(web_view);
-    int32_t kind = 0;
+    int32_t kind = 0, both = 0;
     if (WEBKIT_IS_NOTIFICATION_PERMISSION_REQUEST(request))
         kind = PEOS_WV_ASK_NOTIFICATIONS;
     else if (WEBKIT_IS_GEOLOCATION_PERMISSION_REQUEST(request))
@@ -282,6 +282,7 @@ static gboolean on_permission(WebKitWebView *web_view, WebKitPermissionRequest *
     else if (WEBKIT_IS_USER_MEDIA_PERMISSION_REQUEST(request)) {
         WebKitUserMediaPermissionRequest *m = WEBKIT_USER_MEDIA_PERMISSION_REQUEST(request);
         kind = webkit_user_media_permission_is_for_video_device(m) ? PEOS_WV_ASK_CAMERA : PEOS_WV_ASK_MICROPHONE;
+        both = kind == PEOS_WV_ASK_CAMERA && webkit_user_media_permission_is_for_audio_device(m);
     }
     if (!p || !kind) {
         webkit_permission_request_deny(request);
@@ -290,7 +291,7 @@ static gboolean on_permission(WebKitWebView *web_view, WebKitPermissionRequest *
     int32_t n = g_next_ask++;
     g_hash_table_insert(g_asks, GINT_TO_POINTER(n), g_object_ref(request));
     char *origin = page_origin(web_view);
-    send_msg(PEOS_WV_ASK, p->id, n, kind, 0, 0, origin, -1);
+    send_msg(PEOS_WV_ASK, p->id, n, kind, both, 0, origin, -1);
     g_free(origin);
     return TRUE;
 }
@@ -620,7 +621,9 @@ static void handle(const peos_webview_msg_t *m, const char *text)
         forget(text);
         break;
     case PEOS_WV_SET:
-        if (p && m->v[0] == PEOS_WV_SET_USER_AGENT)
+        if (p && m->v[0] == PEOS_WV_SET_CONSOLE)
+            webkit_settings_set_enable_write_console_messages_to_stdout(webkit_web_view_get_settings(p->web_view), text[0] == '1');
+        else if (p && m->v[0] == PEOS_WV_SET_USER_AGENT)
             webkit_settings_set_user_agent(webkit_web_view_get_settings(p->web_view), text[0] ? text : NULL);
         break;
     default:
@@ -679,6 +682,14 @@ int webview_main(int argc, char **argv)
     g_setenv("XDG_CACHE_HOME", cache, TRUE);
     g_setenv("XDG_CONFIG_HOME", conf, TRUE);
     g_setenv("XDG_DATA_HOME", data, TRUE);
+    // the pages' processes' output: the app's errors, as webview's (the
+    // pages' console with PEOS_WV_SET_CONSOLE)
+    g_setenv("PEOS_WEBKIT_STDOUT", "1", TRUE);
+    // where the media being played are kept (WebKit's default is /var/tmp)
+    char *media = g_build_filename(cache, "media", NULL);
+    g_mkdir_with_parents(media, 0700);
+    g_setenv("WPE_SHELL_MEDIA_DISK_CACHE_PATH", media, TRUE);
+    g_free(media);
     g_mkdir_with_parents(data, 0700);
 
     static const WPEDisplayPeOSHost host = { on_frame, on_cursor, on_copy, on_paste };

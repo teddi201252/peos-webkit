@@ -11,15 +11,20 @@ int NetworkProcessMain(int argc, char** argv);
 }
 
 extern "C" int webview_main(int argc, char** argv);
+// GStreamer's plugins, linked in (gst/plugins.c): before WebKit's media
+extern "C" void peos_gst_register(void);
 
 int main(int argc, char** argv)
 {
     const char* name = argc > 0 && argv[0] ? argv[0] : "";
     if (const char* slash = std::strrchr(name, '/'))
         name = slash + 1;
-    if (!std::strcmp(name, "WPEWebProcess"))
+    if (!std::strcmp(name, "WPEWebProcess")) {
+        peos_gst_register();
         return WebKit::WebProcessMain(argc, argv);
+    }
     if (!std::strcmp(name, "WPENetworkProcess"))
         return WebKit::NetworkProcessMain(argc, argv);
+    peos_gst_register();   // the capture devices may be listed here too
     return webview_main(argc, argv);
 }

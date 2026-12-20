@@ -795,6 +795,45 @@ index 3d2bf0ab..818c4e31 100644
  
 -list(APPEND PAL_LIBRARIES GLib::GLib)
 +list(APPEND PAL_LIBRARIES GLib::GLib LibGcrypt::LibGcrypt Tasn1::Tasn1)
+diff --git a/Source/WebCore/dom/Document.cpp b/Source/WebCore/dom/Document.cpp
+index c27d8d47..88f46dbf 100644
+--- a/Source/WebCore/dom/Document.cpp
++++ b/Source/WebCore/dom/Document.cpp
+@@ -12268,6 +12268,16 @@ RefPtr<ViewTransition> Document::startViewTransition(StartViewTransitionCallback
+         return viewTransition;
+     }
+ 
++#if OS(PEOS)
++    // PeOS draws the pages on the CPU, without compositing, for now
++    // (docs/webkit-port-plan.md, phase 7): a view transition wants layers.
++    // Skipped, as the specification allows: the update callback still runs.
++    if (!settings().acceleratedCompositingEnabled()) {
++        viewTransition->skipViewTransition(Exception { ExceptionCode::InvalidStateError, "View transitions need compositing, which is off."_s });
++        return viewTransition;
++    }
++#endif
++
+     if (RefPtr activeViewTransition = m_activeViewTransition)
+         activeViewTransition->skipViewTransition(Exception { ExceptionCode::AbortError, "Old view transition aborted by new view transition."_s });
+ 
+diff --git a/Source/WebCore/platform/graphics/gstreamer/MediaPlayerPrivateGStreamer.cpp b/Source/WebCore/platform/graphics/gstreamer/MediaPlayerPrivateGStreamer.cpp
+index f8661f7f..46127d49 100644
+--- a/Source/WebCore/platform/graphics/gstreamer/MediaPlayerPrivateGStreamer.cpp
++++ b/Source/WebCore/platform/graphics/gstreamer/MediaPlayerPrivateGStreamer.cpp
+@@ -2917,6 +2917,13 @@ void MediaPlayerPrivateGStreamer::downloadBufferFileCreatedCallback(MediaPlayerP
+ 
+     g_signal_handlers_disconnect_by_func(player->m_downloadBuffer.get(), reinterpret_cast<gpointer>(downloadBufferFileCreatedCallback), player);
+ 
++#if OS(PEOS)
++    // On PeOS a file removed is gone at once, open or not: it stays while it
++    // is used; the download buffer removes it when it closes it (temp-remove),
++    // purgeOldDownloadFiles what a crash left.
++    return;
++#endif
++
+     GUniqueOutPtr<char> downloadFileChars;
+     g_object_get(player->m_downloadBuffer.get(), "temp-location", &downloadFileChars.outPtr(), nullptr);
+     auto downloadFile = GMallocString::unsafeAdoptFromUTF8(WTF::move(downloadFileChars));
 diff --git a/Source/WebKit/NetworkProcess/soup/NetworkProcessSoup.cpp b/Source/WebKit/NetworkProcess/soup/NetworkProcessSoup.cpp
 index 00a23cd5..8d356288 100644
 --- a/Source/WebKit/NetworkProcess/soup/NetworkProcessSoup.cpp
@@ -855,17 +894,19 @@ index 298508fc..f6949763 100644
  }
  
 diff --git a/Source/WebKit/UIProcess/Launcher/glib/ProcessLauncherGLib.cpp b/Source/WebKit/UIProcess/Launcher/glib/ProcessLauncherGLib.cpp
-index b20208ab..dd22cff6 100644
+index b20208ab..5e3aaebc 100644
 --- a/Source/WebKit/UIProcess/Launcher/glib/ProcessLauncherGLib.cpp
 +++ b/Source/WebKit/UIProcess/Launcher/glib/ProcessLauncherGLib.cpp
-@@ -231,7 +231,13 @@ void ProcessLauncher::launchProcess()
+@@ -231,7 +231,15 @@ void ProcessLauncher::launchProcess()
      // must not use a child setup fuction.
      //
      // Please keep this comment in sync with the duplicate comment in XDGDBusProxy::launch.
 +#if OS(PEOS)
-+    // On PeOS the app's standard output is its window's channel to
-+    // Starlight: the processes' own lines must not land in it.
-+    GRefPtr<GSubprocessLauncher> launcher = adoptGRef(g_subprocess_launcher_new(static_cast<GSubprocessFlags>(G_SUBPROCESS_FLAGS_INHERIT_FDS | G_SUBPROCESS_FLAGS_STDOUT_SILENCE)));
++    // On PeOS an app's standard output is its window's channel to
++    // Starlight: the processes' own lines must not land in it. PeOS's web
++    // view (its output is the app's errors) says they may (PEOS_WEBKIT_STDOUT).
++    bool silence = !g_getenv("PEOS_WEBKIT_STDOUT");
++    GRefPtr<GSubprocessLauncher> launcher = adoptGRef(g_subprocess_launcher_new(static_cast<GSubprocessFlags>(G_SUBPROCESS_FLAGS_INHERIT_FDS | (silence ? G_SUBPROCESS_FLAGS_STDOUT_SILENCE : 0))));
 +#else
      GRefPtr<GSubprocessLauncher> launcher = adoptGRef(g_subprocess_launcher_new(G_SUBPROCESS_FLAGS_INHERIT_FDS));
 +#endif
@@ -2637,6 +2678,26 @@ index fb8709a6..838358ab 100644
  #include <execinfo.h>
  #else
  size_t backtrace(void** buffer, size_t size)
+diff --git a/Source/cmake/GStreamerChecks.cmake b/Source/cmake/GStreamerChecks.cmake
+index d36e7190..bfe3bf64 100644
+--- a/Source/cmake/GStreamerChecks.cmake
++++ b/Source/cmake/GStreamerChecks.cmake
+@@ -9,7 +9,14 @@ if (USE_GSTREAMER)
+       else ()
+           set(GSTREAMER_COMPONENTS app pbutils)
+           if (ENABLE_VIDEO)
+-              list(APPEND GSTREAMER_COMPONENTS video mpegts tag gl)
++              list(APPEND GSTREAMER_COMPONENTS video tag)
++              # PeOS: GL and MPEG-TS only when they are on (GStreamer without OpenGL)
++              if (USE_GSTREAMER_GL)
++                  list(APPEND GSTREAMER_COMPONENTS gl)
++              endif ()
++              if (USE_GSTREAMER_MPEGTS)
++                  list(APPEND GSTREAMER_COMPONENTS mpegts)
++              endif ()
+           endif ()
+ 
+           if (ENABLE_WEB_AUDIO)
 diff --git a/Source/cmake/OptionsWPE.cmake b/Source/cmake/OptionsWPE.cmake
 index 09467449..65428eb5 100644
 --- a/Source/cmake/OptionsWPE.cmake

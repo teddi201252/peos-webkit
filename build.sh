@@ -130,7 +130,7 @@ EOF
     done
     local libdir="" st d
     for st in "$m"/packages/packages/*/*; do
-        for d in lib/pkgconfig share/pkgconfig; do
+        for d in lib/pkgconfig share/pkgconfig lib/gstreamer-1.0/pkgconfig; do
             [ -d "$st/$d" ] && libdir="$libdir${libdir:+:}$st/$d"
         done
     done
@@ -169,10 +169,23 @@ icu_data() {
 # sharpyuv; Fontconfig and FreeType; glib-networking's TLS module with
 # OpenSSL, which the NetworkProcess loads itself on PeOS). WebKit's pkg-config targets give only
 # the libraries' own names, enough for shared libraries.
+# And GStreamer's (phase 6): its libraries and the plugins gst/plugins.c
+# registers, each a static library with its .pc (lib/gstreamer-1.0).
+PEOS_GST_PLUGINS="coreelements typefindfunctions app playback audioconvert audioresample audiomixer audiorate
+    videoconvertscale videorate volume gio opus matroska isomp4 vpx audioparsers wavparse id3demux interleave rtp
+    rtpmanager autodetect videoparsersbad audiofx subenc opusparse
+    audiotestsrc videotestsrc dtmf alaw mulaw inter webrtc dtls srtp sctp nice"
+gst_libs() {
+    local p pcs=""
+    for p in $PEOS_GST_PLUGINS; do pcs="$pcs gst$p"; done
+    "$WK/pkg-config" --libs $pcs gstreamer-1.0 gstreamer-app-1.0 gstreamer-pbutils-1.0 gstreamer-video-1.0 \
+        gstreamer-audio-1.0 gstreamer-fft-1.0 gstreamer-tag-1.0 gstreamer-codecparsers-1.0 gstreamer-allocators-1.0 \
+        gstreamer-webrtc-1.0 gstreamer-sdp-1.0 gstreamer-rtp-1.0
+}
 link_tail() {
     local tls
     tls="$(ls "$WK"/mirror/packages/packages/glib-networking/*/lib/gio/modules/libgioopenssl.a)"
-    echo "$(icu_data) $tls $("$WK/pkg-config" --libs libsoup-3.0 libwebp libwebpdemux fontconfig freetype2 openssl gio-unix-2.0 gmodule-2.0)"
+    echo "$(icu_data) $tls $(gst_libs) $("$WK/pkg-config" --libs libsoup-3.0 libwebp libwebpdemux fontconfig freetype2 openssl gio-unix-2.0 gmodule-2.0)"
 }
 
 # Tools WebKit runs on the host while it builds, built for the host:
@@ -211,8 +224,10 @@ jsc() {
 }
 
 # WebKit whole (PORT=WPE, phase 4): WebCore, WebKit and the WPE Platform
-# API, static; drawn with Skia. Off until their phase: the media
-# (GStreamer, phase 6), WebGL and the GPU process (phase 7). Off for PeOS:
+# API, static; drawn with Skia. The media with GStreamer (phase 6):
+# <video>, <audio>, MediaSource, Web Audio, on the CPU (no GStreamer GL);
+# WebRTC and the capture (getUserMedia). Off: WebCodecs, WebGL and the GPU
+# process (phase 7). Off for PeOS:
 # the DRM and Wayland platforms, libwpe's old API, WebDriver, the
 # documentation and GObject introspection, the sandbox (bubblewrap).
 webkit() {
@@ -225,13 +240,14 @@ webkit() {
         -DENABLE_DOCUMENTATION=OFF -DENABLE_INTROSPECTION=OFF -DENABLE_JOURNALD_LOG=OFF
         -DENABLE_WPE_PLATFORM=ON -DENABLE_WPE_PLATFORM_DRM=OFF -DENABLE_WPE_PLATFORM_WAYLAND=OFF
         -DENABLE_WPE_PLATFORM_HEADLESS=ON -DENABLE_WPE_PLATFORM_PEOS=ON -DENABLE_WPE_LEGACY_API=OFF -DENABLE_WPE_QT_API=OFF
-        -DENABLE_VIDEO=OFF -DENABLE_WEB_AUDIO=OFF -DENABLE_MEDIA_STREAM=OFF -DENABLE_MEDIA_RECORDER=OFF
-        -DENABLE_WEB_CODECS=OFF -DENABLE_ENCRYPTED_MEDIA=OFF -DENABLE_WEBGL=OFF -DENABLE_GPU_PROCESS=OFF
+        -DENABLE_VIDEO=ON -DENABLE_WEB_AUDIO=ON -DENABLE_MEDIA_SOURCE=ON -DENABLE_MEDIA_STREAM=ON
+        -DENABLE_MEDIA_RECORDER=OFF -DENABLE_WEB_RTC=ON -DENABLE_WEB_CODECS=OFF -DENABLE_ENCRYPTED_MEDIA=OFF -DENABLE_WEBGL=OFF -DENABLE_GPU_PROCESS=OFF
         -DENABLE_WEBDRIVER=OFF -DENABLE_SPELLCHECK=OFF -DENABLE_SPEECH_SYNTHESIS=OFF -DENABLE_GAMEPAD=OFF
         -DENABLE_BUBBLEWRAP_SANDBOX=OFF -DENABLE_MINIBROWSER=OFF -DENABLE_API_TESTS=OFF -DENABLE_LAYOUT_TESTS=OFF
         -DUSE_ATK=OFF -DUSE_FLITE=OFF -DUSE_GBM=OFF -DUSE_LIBDRM=OFF -DUSE_LIBBACKTRACE=OFF -DUSE_LIBHYPHEN=OFF
         -DUSE_SYSPROF_CAPTURE=OFF -DUSE_SYSTEM_UNIFDEF=ON -DUSE_AVIF=OFF -DUSE_JPEGXL=OFF -DUSE_LCMS=OFF
-        -DUSE_WOFF2=OFF -DUSE_GSTREAMER=OFF -DLIBEXEC_INSTALL_DIR=/system/webkit
+        -DUSE_WOFF2=OFF -DUSE_GSTREAMER=ON -DUSE_GSTREAMER_GL=OFF
+        -DUSE_GSTREAMER_WEBRTC=ON -DUSE_GSTREAMER_MPEGTS=OFF -DLIBEXEC_INSTALL_DIR=/system/webkit
         -DCMAKE_CXX_STANDARD_LIBRARIES="$(link_tail)")
     if [ ! -f "$b/build.ninja" ] || [ "$(cat "$b/.peos-args" 2>/dev/null)" != "${args[*]}" ]; then
         cmake -S "$SRC" -B "$b" "${args[@]}"
@@ -279,10 +295,16 @@ webview() {
     local flags=(-I"$inc" -I"$inc/wpe-platform" $("$WK/pkg-config" --cflags gio-2.0 libsoup-3.0 xkbcommon))
     "$WK/peos-gcc" -O2 -std=gnu11 -Wall -c "$PORT/webview/webview.c" -o "$b/webview.o" "${flags[@]}"
     "$WK/peos-g++" -O2 -c "$PORT/webview/main.cpp" -o "$b/webview-main.o"
+    # GStreamer's plugins registered in the WebProcess, and PeOS's sound
+    local gflags=($("$WK/pkg-config" --cflags gstreamer-1.0 gstreamer-audio-1.0 gstreamer-video-1.0 gstreamer-base-1.0))
+    "$WK/peos-gcc" -O2 -std=gnu11 -Wall -c "$PORT/gst/plugins.c" -o "$b/peos-gst-plugins.o" "${gflags[@]}"
+    "$WK/peos-gcc" -O2 -std=gnu11 -Wall -DGST_PLUGIN_BUILD_STATIC -c "$PORT/gst/peosaudiosink.c" \
+        -o "$b/peos-gst-audiosink.o" "${gflags[@]}"
+    "$WK/peos-gcc" -O2 -std=gnu11 -Wall -DGST_PLUGIN_BUILD_STATIC -c "$PORT/gst/peossrc.c" -o "$b/peos-gst-src.o" "${gflags[@]}"
     local cmd main="Source/WebKit/CMakeFiles/WebProcess.dir/WebProcess/EntryPoint/unix/WebProcessMain.cpp.o"
     cmd="$(cd "$b" && ninja -t commands bin/WPEWebProcess | tail -1)"
     case "$cmd" in *"$main"*) ;; *) echo "webkit: WPEWebProcess's link has no $main"; exit 1 ;; esac
-    cmd="${cmd//$main/$b/webview-main.o $b/webview.o}"
+    cmd="${cmd//$main/$b/webview-main.o $b/webview.o $b/peos-gst-plugins.o $b/peos-gst-audiosink.o $b/peos-gst-src.o}"
     cmd="${cmd//-o bin\/WPEWebProcess/-o bin/webkit}"
     (cd "$b" && eval "$cmd")
     "$TC/x86_64-peos-strip" -o "$OUT/webkit" "$b/bin/webkit"

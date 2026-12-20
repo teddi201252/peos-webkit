@@ -78,4 +78,6 @@ make bench-jsc      # the same script as Pegasus's engine, timed
 make test-wpe       # WebKit in a Starlight window: pages, HTTPS, input
 make test-webview   # the web view from a native app: the same through its protocol
 make test-pegasus-webkit   # Pegasus with WebKit: input, find, zoom, tabs, back, a download
+make test-webkit-media     # a VP9 and Opus video, the same through MediaSource, its sound
+make test-webkit-rtc       # a WebRTC call between two connections of a page, camera and microphone
 ```

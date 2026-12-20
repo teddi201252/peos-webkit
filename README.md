@@ -16,7 +16,9 @@ view answers with the page's frames in shared memory and its state
 is the web view, WebKit's WebProcess and its NetworkProcess. Pages come
 over HTTPS, the mouse, the keyboard and PeOS's clipboard work, and
 **JavaScriptCore** runs with its interpreter and every JIT (Baseline, DFG,
-FTL, WebAssembly). The media and the GPU come next.
+FTL, WebAssembly). **The media** go through GStreamer, static, with
+PeOS's sound, microphone and cameras: `<video>`, `<audio>`, MediaSource,
+Web Audio and WebRTC calls. The GPU comes next.
 
 It is also meant as an example: how a big C++ program written for Linux
 meets a system that is not POSIX. PeOS has no signals, no `fork`, and never
@@ -37,6 +39,7 @@ small, and listed below.
 | `patches/0001-peos.patch` | every change to WebKit's sources, against the release |
 | `webview/` | PeOS's web view (`webview.c`, GLib and WebKit's API) and the one `main` of the web view, the WebProcess and the NetworkProcess (`main.cpp`) |
 | `data/` | what goes beside it in `/system/webkit`: Fontconfig's configuration (the pages' fonts and CSS families) and the web's file types |
+| `gst/` | GStreamer on PeOS: the plugins linked in and registered at the start (`plugins.c`: no `dlopen`, no registry), PeOS's sound (`peosaudiosink.c`), its microphone and cameras (`peossrc.c`) |
 | `LICENSE` | the GNU LGPL 2.1, WebKit's licence; each file the patch touches keeps its own (LGPL 2.1 or BSD) |
 
 ## What the patch does
