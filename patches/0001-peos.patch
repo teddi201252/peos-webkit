@@ -1231,10 +1231,10 @@ index 00000000..bebbfdd4
 +)
 diff --git a/Source/WebKit/WPEPlatform/wpe/peos/WPEDisplayPeOS.cpp b/Source/WebKit/WPEPlatform/wpe/peos/WPEDisplayPeOS.cpp
 new file mode 100755
-index 00000000..67f6e159
+index 00000000..5671dbdf
 --- /dev/null
 +++ b/Source/WebKit/WPEPlatform/wpe/peos/WPEDisplayPeOS.cpp
-@@ -0,0 +1,859 @@
+@@ -0,0 +1,864 @@
 +/*
 + * Copyright (C) 2026 PeOS
 + *
@@ -1703,6 +1703,7 @@ index 00000000..67f6e159
 +    bool added = !priv->screen;
 +    if (added)
 +        priv->screen = adoptGRef(WPE_SCREEN(g_object_new(WPE_TYPE_SCREEN_PEOS, "id", 1, nullptr)));
++    wpe_screen_set_position(priv->screen.get(), 0, 0);   // the only screen: at the origin
 +    wpe_screen_set_size(priv->screen.get(), static_cast<int>(width), static_cast<int>(height));
 +    // its size in millimetres at 96 pixels an inch: PeOS does not know the
 +    // panel's own (WebKit makes the dots an inch of it)
@@ -1865,6 +1866,10 @@ index 00000000..67f6e159
 +{
 +    auto* displayPeOS = WPE_DISPLAY_PEOS(display);
 +    auto* priv = displayPeOS->priv;
++    // Starlight's windows have a pointer and a keyboard (a trackpad is a
++    // mouse): what the pages' media queries say (pointer: fine, hover).
++    // None before, as a browser with no input device.
++    wpe_display_set_available_input_devices(display, static_cast<WPEAvailableInputDevices>(WPE_AVAILABLE_INPUT_DEVICE_MOUSE | WPE_AVAILABLE_INPUT_DEVICE_KEYBOARD));
 +    // hosted: the app has the window, and forwards its events
 +    if (priv->hosted)
 +        return TRUE;
