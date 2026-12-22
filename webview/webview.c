@@ -31,6 +31,8 @@ typedef struct {
     uint8_t *surface;          // mapped read-write here, read-only in the app
     uint32_t w, h, stride;     // the page's size; the memory may be larger
     uint64_t surface_len;
+    char *menu_image;          // the image of its last PEOS_WV_MENU (PEOS_WV_SAVE_IMAGE)
+    uint32_t menu_n;           // which menu: a later one drops those still being asked
 } page_t;
 
 static int64_t g_fd = -1;
@@ -309,6 +311,108 @@ static void on_target(WebKitWebView *web_view, WebKitHitTestResult *hit, guint m
     send_msg(PEOS_WV_LINK, p->id, 0, 0, 0, 0, link ? link : "", -1);
 }
 
+// ---- the right button's menu: the app's own (PEOS_WV_MENU) ----
+
+// What a menu waits for from the page's process: the text chosen, or what a
+// field's editor can do now.
+#define MENU_LINK_MAX 2047   // a longer address (data:) is not told
+#define MENU_TEXT_MAX 1000   // of the text chosen, enough to search it
+typedef struct {
+    uint32_t page, n;
+    int32_t x, y, flags, waits;
+    char *link, *text;
+} menu_ask_t;
+
+static void menu_part(menu_ask_t *a)
+{
+    if (--a->waits > 0)
+        return;
+    page_t *p = page_by_id(a->page);
+    if (p && p->menu_n == a->n) {
+        const char *image = p->menu_image && strlen(p->menu_image) <= MENU_LINK_MAX ? p->menu_image : "";
+        char *all = g_strdup_printf("%s\n%s\n%s", a->link ? a->link : "", image, a->text ? a->text : "");
+        send_msg(PEOS_WV_MENU, p->id, a->x, a->y, a->flags, 0, all, -1);
+        g_free(all);
+    }
+    g_free(a->link);
+    g_free(a->text);
+    g_free(a);
+}
+
+static void on_menu_text(GObject *object, GAsyncResult *result, gpointer data)
+{
+    menu_ask_t *a = data;
+    JSCValue *v = webkit_web_view_evaluate_javascript_finish(WEBKIT_WEB_VIEW(object), result, NULL);
+    if (v) {
+        char *t = jsc_value_to_string(v);
+        char *ok = t ? g_utf8_make_valid(t, -1) : NULL;
+        if (ok)
+            a->text = g_utf8_substring(ok, 0, MIN(g_utf8_strlen(ok, -1), MENU_TEXT_MAX));
+        g_free(ok);
+        g_free(t);
+        g_object_unref(v);
+    }
+    menu_part(a);
+}
+
+static void menu_can(GObject *object, GAsyncResult *result, menu_ask_t *a, int32_t flag)
+{
+    if (webkit_web_view_can_execute_editing_command_finish(WEBKIT_WEB_VIEW(object), result, NULL))
+        a->flags |= flag;
+    menu_part(a);
+}
+static void on_can_undo(GObject *o, GAsyncResult *r, gpointer a) { menu_can(o, r, a, PEOS_WV_MENU_CAN_UNDO); }
+static void on_can_redo(GObject *o, GAsyncResult *r, gpointer a) { menu_can(o, r, a, PEOS_WV_MENU_CAN_REDO); }
+static void on_can_cut(GObject *o, GAsyncResult *r, gpointer a) { menu_can(o, r, a, PEOS_WV_MENU_CAN_CUT); }
+static void on_can_copy(GObject *o, GAsyncResult *r, gpointer a) { menu_can(o, r, a, PEOS_WV_MENU_CAN_COPY); }
+static void on_can_paste(GObject *o, GAsyncResult *r, gpointer a) { menu_can(o, r, a, PEOS_WV_MENU_CAN_PASTE); }
+
+// The page had its contextmenu event and did not keep it (WebKit tells only
+// then). TRUE: WebKit shows no menu of its own.
+static gboolean on_context_menu(WebKitWebView *web_view, WebKitContextMenu *menu, WebKitHitTestResult *hit, gpointer data)
+{
+    (void)data;
+    page_t *p = page_by_web_view(web_view);
+    if (!p)
+        return TRUE;
+    menu_ask_t *a = g_new0(menu_ask_t, 1);
+    a->page = p->id;
+    a->n = ++p->menu_n;
+    gint x = 0, y = 0;
+    if (webkit_context_menu_get_position(menu, &x, &y)) {
+        a->x = x;
+        a->y = y;
+    }
+    g_clear_pointer(&p->menu_image, g_free);
+    if (webkit_hit_test_result_context_is_link(hit)) {
+        const char *uri = webkit_hit_test_result_get_link_uri(hit);
+        a->flags |= PEOS_WV_MENU_LINK;
+        if (uri && strlen(uri) <= MENU_LINK_MAX)
+            a->link = g_strdup(uri);
+    }
+    if (webkit_hit_test_result_context_is_image(hit)) {
+        a->flags |= PEOS_WV_MENU_IMAGE;
+        p->menu_image = g_strdup(webkit_hit_test_result_get_image_uri(hit));
+    }
+    a->waits = 1;
+    if (webkit_hit_test_result_context_is_editable(hit)) {
+        a->flags |= PEOS_WV_MENU_FIELD;
+        a->waits += 5;
+        webkit_web_view_can_execute_editing_command(web_view, WEBKIT_EDITING_COMMAND_UNDO, NULL, on_can_undo, a);
+        webkit_web_view_can_execute_editing_command(web_view, WEBKIT_EDITING_COMMAND_REDO, NULL, on_can_redo, a);
+        webkit_web_view_can_execute_editing_command(web_view, WEBKIT_EDITING_COMMAND_CUT, NULL, on_can_cut, a);
+        webkit_web_view_can_execute_editing_command(web_view, WEBKIT_EDITING_COMMAND_COPY, NULL, on_can_copy, a);
+        webkit_web_view_can_execute_editing_command(web_view, WEBKIT_EDITING_COMMAND_PASTE, NULL, on_can_paste, a);
+    } else if (webkit_hit_test_result_context_is_selection(hit)) {
+        // in a world of its own: the page's scripts do not see it, nor change it
+        a->flags |= PEOS_WV_MENU_SELECTION;
+        a->waits++;
+        webkit_web_view_evaluate_javascript(web_view, "String(getSelection())", -1, "peos-menu", NULL, NULL, on_menu_text, a);
+    }
+    menu_part(a);
+    return TRUE;
+}
+
 // A site's notification (after the user allowed it): the app shows it.
 static gboolean on_notification(WebKitWebView *web_view, WebKitNotification *n, gpointer data)
 {
@@ -426,9 +530,35 @@ static void on_dl_failed(WebKitDownload *dl, GError *error, gpointer data)
 }
 
 // The file: /downloads/<the name the site suggests>, not over another one.
+// An image saved from the menu: the file the user chose, over it (the
+// picker asked).
 static gboolean on_dl_destination(WebKitDownload *dl, char *name, gpointer data)
 {
     (void)data;
+    const char *chosen = g_object_get_data(G_OBJECT(dl), "peos-path");
+    if (chosen) {
+        static const char *const kinds[][2] = {
+            { "image/jpeg", ".jpg" }, { "image/png", ".png" }, { "image/gif", ".gif" }, { "image/webp", ".webp" },
+            { "image/svg+xml", ".svg" }, { "image/avif", ".avif" }, { "image/bmp", ".bmp" }, { "image/x-icon", ".ico" },
+            { "image/vnd.microsoft.icon", ".ico" },
+        };
+        WebKitURIResponse *r = webkit_download_get_response(dl);
+        const char *mime = r ? webkit_uri_response_get_mime_type(r) : NULL, *ext = "";
+        const char *base = strrchr(chosen, '/') ? strrchr(chosen, '/') + 1 : chosen;
+        for (size_t i = 0; !strchr(base, '.') && i < G_N_ELEMENTS(kinds); i++)
+            if (!g_ascii_strcasecmp(mime ? mime : "", kinds[i][0]))
+                ext = kinds[i][1];
+        char *path = g_strconcat(chosen, ext, NULL);
+        for (int n = 2; ext[0] && g_file_test(path, G_FILE_TEST_EXISTS) && n < 1000; n++) {   // a name the picker did not ask about
+            g_free(path);
+            path = g_strdup_printf("%s (%d)%s", chosen, n, ext);
+        }
+        webkit_download_set_allow_overwrite(dl, !ext[0]);
+        webkit_download_set_destination(dl, path);
+        g_free(path);
+        dl_send(dl, PEOS_WV_DL_STARTED);
+        return TRUE;
+    }
     char *base = g_path_get_basename(name && *name ? name : "download");
     g_mkdir_with_parents("/downloads", 0755);
     char *path = g_build_filename("/downloads", base, NULL);
@@ -457,6 +587,17 @@ static void on_download(WebKitNetworkSession *session, WebKitDownload *dl, gpoin
     g_signal_connect(dl, "received-data", G_CALLBACK(on_dl_received), NULL);
     g_signal_connect(dl, "finished", G_CALLBACK(on_dl_finished), NULL);
     g_signal_connect(dl, "failed", G_CALLBACK(on_dl_failed), NULL);
+}
+
+// The image of the page's last menu into path.
+static void save_image(page_t *p, const char *path)
+{
+    if (!p->menu_image || path[0] != '/')
+        return;
+    // on_download has it when it starts: its file is asked then
+    WebKitDownload *dl = webkit_web_view_download_uri(p->web_view, p->menu_image);
+    g_object_set_data_full(G_OBJECT(dl), "peos-path", g_strdup(path), g_free);
+    g_object_unref(dl);   // WebKit's client keeps it until it ends
 }
 
 // ---- the app's messages ----
@@ -488,6 +629,7 @@ static void new_page(uint32_t id, uint32_t w, uint32_t h)
     g_signal_connect(p->web_view, "web-process-terminated", G_CALLBACK(on_terminated), NULL);
     g_signal_connect(p->web_view, "mouse-target-changed", G_CALLBACK(on_target), NULL);
     g_signal_connect(p->web_view, "show-notification", G_CALLBACK(on_notification), NULL);
+    g_signal_connect(p->web_view, "context-menu", G_CALLBACK(on_context_menu), NULL);
     WebKitFindController *find = webkit_web_view_get_find_controller(p->web_view);
     g_signal_connect(find, "counted-matches", G_CALLBACK(on_counted), p);
     g_signal_connect(find, "found-text", G_CALLBACK(on_counted), p);
@@ -509,6 +651,7 @@ static void close_page(page_t *p)
         (void)peos_munmap((uint64_t)(uintptr_t)p->surface, p->surface_len);
     if (p->surface_fd >= 0)
         (void)peos_fclose((uint64_t)p->surface_fd);
+    g_free(p->menu_image);
     memset(p, 0, sizeof(*p));
 }
 
@@ -670,6 +813,16 @@ static void handle(const peos_webview_msg_t *m, const char *text)
     }
     case PEOS_WV_FORGET:
         forget(text);
+        break;
+    case PEOS_WV_EDIT:
+        if (p && m->v[0] == PEOS_WV_EDIT_DELETE)
+            webkit_web_view_execute_editing_command(p->web_view, "Delete");
+        else if (p && m->v[0] == PEOS_WV_EDIT_SELECT_ALL)
+            webkit_web_view_execute_editing_command(p->web_view, WEBKIT_EDITING_COMMAND_SELECT_ALL);
+        break;
+    case PEOS_WV_SAVE_IMAGE:
+        if (p)
+            save_image(p, text);
         break;
     case PEOS_WV_SET:
         if (p && m->v[0] == PEOS_WV_SET_CONSOLE) {
