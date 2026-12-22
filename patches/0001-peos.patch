@@ -984,6 +984,21 @@ index c27d8d47..e8712080 100644
      if (RefPtr activeViewTransition = m_activeViewTransition)
          activeViewTransition->skipViewTransition(Exception { ExceptionCode::AbortError, "Old view transition aborted by new view transition."_s });
  
+diff --git a/Source/WebCore/editing/Editor.cpp b/Source/WebCore/editing/Editor.cpp
+index 90bb0ef6..3cdfb69c 100644
+--- a/Source/WebCore/editing/Editor.cpp
++++ b/Source/WebCore/editing/Editor.cpp
+@@ -698,6 +698,10 @@ void Editor::pasteAsPlainTextBypassingDHTML()
+ void Editor::pasteAsPlainTextWithPasteboard(Pasteboard& pasteboard)
+ {
+     String text = readPlainTextFromPasteboard(pasteboard);
++    // The clipboard holds no text (a picture): inserting "" would delete what
++    // is selected.
++    if (text.isEmpty())
++        return;
+     if (client() && client()->shouldInsertText(text, selectedRange(), EditorInsertAction::Pasted))
+         pasteAsPlainText(text, canSmartReplaceWithPasteboard(pasteboard));
+ }
 diff --git a/Source/WebCore/page/NavigatorBase.cpp b/Source/WebCore/page/NavigatorBase.cpp
 index 93a8e71c..5265060d 100644
 --- a/Source/WebCore/page/NavigatorBase.cpp
@@ -1165,6 +1180,49 @@ index 4c9c2679..f996b987 100644
          return SkImageInfo::Make(width, height, kBGRA_8888_SkColorType, alphaType, SkColorSpace::MakeSRGB());
      }
  
+diff --git a/Source/WebKit/UIProcess/wpe/WebPasteboardProxyWPE.cpp b/Source/WebKit/UIProcess/wpe/WebPasteboardProxyWPE.cpp
+index 0c6ea959..05d27529 100644
+--- a/Source/WebKit/UIProcess/wpe/WebPasteboardProxyWPE.cpp
++++ b/Source/WebKit/UIProcess/wpe/WebPasteboardProxyWPE.cpp
+@@ -159,26 +159,28 @@ void WebPasteboardProxy::typesSafeForDOMToReadAndWrite(IPC::Connection&, const S
+ #if ENABLE(WPE_PLATFORM)
+     if (WKWPE::isUsingWPEPlatformAPI()) {
+         auto* clipboard = wpe_display_get_clipboard(wpe_display_get_primary());
++        ListHashSet<String> domTypes;
+         if (GRefPtr<GBytes> bytes = adoptGRef(wpe_clipboard_read_bytes(clipboard, PasteboardCustomData::wpeType().characters()))) {
+-            ListHashSet<String> domTypes;
+             Ref buffer = SharedBuffer::create(bytes.get());
+             auto customData = PasteboardCustomData::fromSharedBuffer(buffer.get());
+             if (customData.origin() == origin) {
+                 for (auto& type : customData.orderedTypes())
+                     domTypes.add(type);
+             }
++        }
+ 
+-            for (const char* format : span(wpe_clipboard_get_formats(clipboard))) {
+-                String formatString = String::fromUTF8(format);
+-                if (formatString == PasteboardCustomData::wpeType())
+-                    continue;
++        // Another program's text has no custom data of WebKit's: its formats
++        // are told all the same.
++        for (const char* format : span(wpe_clipboard_get_formats(clipboard))) {
++            String formatString = String::fromUTF8(format);
++            if (formatString == PasteboardCustomData::wpeType())
++                continue;
+ 
+-                if (Pasteboard::isSafeTypeForDOMToReadAndWrite(formatString))
+-                    domTypes.add(formatString);
+-            }
+-            completionHandler(copyToVector(domTypes));
+-            return;
++            if (Pasteboard::isSafeTypeForDOMToReadAndWrite(formatString))
++                domTypes.add(formatString);
+         }
++        completionHandler(copyToVector(domTypes));
++        return;
+     }
+ #endif
+     completionHandler({ });
 diff --git a/Source/WebKit/WPEPlatform/CMakeLists.txt b/Source/WebKit/WPEPlatform/CMakeLists.txt
 index d996a7ba..1c22014d 100644
 --- a/Source/WebKit/WPEPlatform/CMakeLists.txt
@@ -1244,10 +1302,10 @@ index 00000000..bebbfdd4
 +)
 diff --git a/Source/WebKit/WPEPlatform/wpe/peos/WPEDisplayPeOS.cpp b/Source/WebKit/WPEPlatform/wpe/peos/WPEDisplayPeOS.cpp
 new file mode 100755
-index 00000000..5671dbdf
+index 00000000..fba981a2
 --- /dev/null
 +++ b/Source/WebKit/WPEPlatform/wpe/peos/WPEDisplayPeOS.cpp
-@@ -0,0 +1,864 @@
+@@ -0,0 +1,893 @@
 +/*
 + * Copyright (C) 2026 PeOS
 + *
@@ -1437,21 +1495,26 @@ index 00000000..5671dbdf
 +
 +static void wpeDisplayPeOSClipboardCopy(WPEDisplayPeOS*, const char* text, size_t length);
 +
-+// ---- the clipboard: Starlight's, one text. WebKit's copies go to it
++// ---- the clipboard: Starlight's, one text or one picture. WebKit's copies go to it
 +// (slui_clipboard_copy); to paste, its text is asked for first
-+// (slui_clipboard_request) and comes as SLUI_EVENT_CLIPBOARD ----
++// (slui_clipboard_request) and comes as SLUI_EVENT_CLIPBOARD; a picture,
++// hosted, as wpe_display_peos_paste_image ----
 +
 +#define WPE_TYPE_CLIPBOARD_PEOS (wpe_clipboard_peos_get_type())
 +G_DECLARE_FINAL_TYPE(WPEClipboardPeOS, wpe_clipboard_peos, WPE, CLIPBOARD_PEOS, WPEClipboard)
 +
 +struct _WPEClipboardPeOSPrivate {
-+    GRefPtr<GBytes> text; // what Starlight's clipboard held when last asked
++    // what Starlight's clipboard held when last asked, one of the two:
++    GRefPtr<GBytes> text;
++    GRefPtr<GBytes> image; // a PNG
 +};
 +WEBKIT_DEFINE_FINAL_TYPE(WPEClipboardPeOS, wpe_clipboard_peos, WPE_TYPE_CLIPBOARD, WPEClipboard)
 +
 +static GBytes* wpeClipboardPeOSRead(WPEClipboard* clipboard, const char* format)
 +{
 +    auto* priv = WPE_CLIPBOARD_PEOS(clipboard)->priv;
++    if (priv->image)
++        return g_strcmp0(format, "image/png") ? nullptr : g_bytes_ref(priv->image.get());
 +    if (!priv->text || !g_str_has_prefix(format, "text/plain"))
 +        return nullptr;
 +    return g_bytes_ref(priv->text.get());
@@ -1479,10 +1542,23 @@ index 00000000..5671dbdf
 +static void clipboardFromStarlight(WPEClipboard* clipboard, const char* text, size_t length)
 +{
 +    WPE_CLIPBOARD_PEOS(clipboard)->priv->text = adoptGRef(g_bytes_new(text, length));
++    WPE_CLIPBOARD_PEOS(clipboard)->priv->image = nullptr;
 +    GRefPtr<GPtrArray> formats = adoptGRef(g_ptr_array_new());
 +    g_ptr_array_add(formats.get(), const_cast<char*>(g_intern_static_string("text/plain")));
 +    g_ptr_array_add(formats.get(), const_cast<char*>(g_intern_static_string("text/plain;charset=utf-8")));
 +    // null-terminated, the terminator not counted (as WPEClipboard's own)
++    g_ptr_array_add(formats.get(), nullptr);
++    g_ptr_array_set_size(formats.get(), formats->len - 1);
++    WPE_CLIPBOARD_GET_CLASS(clipboard)->changed(clipboard, formats.get(), FALSE, nullptr);
++}
++
++// Or this picture.
++static void clipboardImageFromStarlight(WPEClipboard* clipboard, GBytes* png)
++{
++    WPE_CLIPBOARD_PEOS(clipboard)->priv->text = nullptr;
++    WPE_CLIPBOARD_PEOS(clipboard)->priv->image = png;
++    GRefPtr<GPtrArray> formats = adoptGRef(g_ptr_array_new());
++    g_ptr_array_add(formats.get(), const_cast<char*>(g_intern_static_string("image/png")));
 +    g_ptr_array_add(formats.get(), nullptr);
 +    g_ptr_array_set_size(formats.get(), formats->len - 1);
 +    WPE_CLIPBOARD_GET_CLASS(clipboard)->changed(clipboard, formats.get(), FALSE, nullptr);
@@ -2027,6 +2103,17 @@ index 00000000..5671dbdf
 +    slui_pixels_damage(x, y, width, height);
 +}
 +
++// The clipboard holds this picture: pasted in the view that takes the
++// input, if a paste asked for it.
++void wpe_display_peos_paste_image(WPEDisplayPeOS* display, GBytes* png)
++{
++    g_return_if_fail(WPE_IS_DISPLAY_PEOS(display));
++    g_return_if_fail(png);
++    clipboardImageFromStarlight(wpe_display_get_clipboard(WPE_DISPLAY(display)), png);
++    if (std::exchange(display->priv->pastePending, false))
++        sendClipboardKey(display, WPE_KEY_Paste, 135 + 8);
++}
++
 +static void wpeDisplayPeOSClipboardCopy(WPEDisplayPeOS* display, const char* text, size_t length)
 +{
 +    auto* priv = display->priv;
@@ -2114,10 +2201,10 @@ index 00000000..5671dbdf
 +}
 diff --git a/Source/WebKit/WPEPlatform/wpe/peos/WPEDisplayPeOS.h b/Source/WebKit/WPEPlatform/wpe/peos/WPEDisplayPeOS.h
 new file mode 100755
-index 00000000..04cf7dbb
+index 00000000..132ae813
 --- /dev/null
 +++ b/Source/WebKit/WPEPlatform/wpe/peos/WPEDisplayPeOS.h
-@@ -0,0 +1,88 @@
+@@ -0,0 +1,91 @@
 +/*
 + * Copyright (C) 2026 PeOS
 + *
@@ -2188,8 +2275,9 @@ index 00000000..04cf7dbb
 +    void (*clipboard_copy) (const char *text,
 +                            gsize       length,
 +                            gpointer    user_data);
-+    /* A paste: the clipboard's text is wanted, given back as a
-+     * SLUI_EVENT_CLIPBOARD to wpe_display_peos_handle_event. */
++    /* A paste: what the clipboard holds is wanted, a text given back as a
++     * SLUI_EVENT_CLIPBOARD to wpe_display_peos_handle_event, a picture to
++     * wpe_display_peos_paste_image. */
 +    void (*clipboard_request) (gpointer user_data);
 +} WPEDisplayPeOSHost;
 +
@@ -2199,6 +2287,8 @@ index 00000000..04cf7dbb
 +                                                        WPEView                  *view);
 +WPE_API void        wpe_display_peos_handle_event      (WPEDisplayPeOS           *display,
 +                                                        const slui_event_t       *event);
++WPE_API void        wpe_display_peos_paste_image       (WPEDisplayPeOS           *display,
++                                                        GBytes                   *png);
 +WPE_API void        wpe_display_peos_resize_view       (WPEView                  *view,
 +                                                        int                       width,
 +                                                        int                       height);
@@ -2776,6 +2866,35 @@ index 9220be1e..22bc4fc7 100644
      WebProcess::singleton().parentProcessConnection()->send(Messages::AcceleratedBackingStore::DidCreateSHMBuffer(m_id, WTF::move(bitmapHandle)), m_surface->surfaceID());
  }
  
+diff --git a/Source/WebKit/WebProcess/WebPage/WebContextMenu.cpp b/Source/WebKit/WebProcess/WebPage/WebContextMenu.cpp
+index c8762591..11824806 100644
+--- a/Source/WebKit/WebProcess/WebPage/WebContextMenu.cpp
++++ b/Source/WebKit/WebProcess/WebPage/WebContextMenu.cpp
+@@ -55,6 +55,9 @@ bool WebContextMenu::show()
+ {
+     Ref page = *m_page;
+     auto& controller = page->corePage()->contextMenuController();
++    // The page kept its contextmenu event: the hit test here is an older menu's.
++    if (!controller.contextMenu())
++        return false;
+     RefPtr frame = controller.hitTestResult().innerNodeFrame();
+     if (!frame)
+         return false;
+diff --git a/Source/WebKit/WebProcess/WebPage/WebFrame.cpp b/Source/WebKit/WebProcess/WebPage/WebFrame.cpp
+index da8631cc..7812976d 100644
+--- a/Source/WebKit/WebProcess/WebPage/WebFrame.cpp
++++ b/Source/WebKit/WebProcess/WebPage/WebFrame.cpp
+@@ -1468,6 +1468,10 @@ bool WebFrame::handleContextMenuEvent(const PlatformMouseEvent& platformMouseEve
+     if (result.innerNonSharedNode())
+         frame = *result.innerNonSharedNode()->document().frame();
+ 
++#if ENABLE(CONTEXT_MENUS)
++    // The menu before is not this one's, if the page keeps the event.
++    protect(page())->corePage()->contextMenuController().clearContextMenu();
++#endif
+     bool handled = frame->eventHandler().sendContextMenuEvent(platformMouseEvent);
+ #if ENABLE(CONTEXT_MENUS)
+     if (handled && protect(protect(page())->contextMenu())->show())
 diff --git a/Source/WebKit/WebProcess/glib/WebProcessGLib.cpp b/Source/WebKit/WebProcess/glib/WebProcessGLib.cpp
 index 85bc7f23..feabf679 100644
 --- a/Source/WebKit/WebProcess/glib/WebProcessGLib.cpp

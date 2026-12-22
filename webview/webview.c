@@ -311,6 +311,54 @@ static void on_target(WebKitWebView *web_view, WebKitHitTestResult *hit, guint m
     send_msg(PEOS_WV_LINK, p->id, 0, 0, 0, 0, link ? link : "", -1);
 }
 
+// ---- a picture pasted (PEOS_WV_PASTE_IMAGE) ----
+
+// Whether the page took it: its own script did (it kept the event), or the
+// place is one WebKit puts pictures in. Asked before the paste, in a world of
+// its own; answered after the page's listeners ran. No event within 3
+// seconds (the paste went to a frame inside the page): nothing is said.
+static const char k_paste_taken[] =
+    "return new Promise(done => {"
+    "  const on = e => {"
+    "    clearTimeout(late);"
+    "    const t = e.composedPath()[0], el = t instanceof Element ? t : t && t.parentElement;"
+    "    const rich = !!el && el.isContentEditable && getComputedStyle(el).webkitUserModify !== 'read-write-plaintext-only';"
+    "    setTimeout(() => done(e.defaultPrevented || rich ? 'taken' : 'text'), 0);"
+    "  };"
+    "  const late = setTimeout(() => { removeEventListener('paste', on, true); done(''); }, 3000);"
+    "  addEventListener('paste', on, { capture: true, once: true });"
+    "});";
+
+static void on_paste_taken(GObject *object, GAsyncResult *result, gpointer data)
+{
+    (void)data;
+    JSCValue *v = webkit_web_view_call_async_javascript_function_finish(WEBKIT_WEB_VIEW(object), result, NULL);
+    if (!v)
+        return;
+    char *t = jsc_value_to_string(v);
+    page_t *p = page_by_web_view(WEBKIT_WEB_VIEW(object));
+    if (p && !g_strcmp0(t, "text"))
+        send_msg(PEOS_WV_PASTE, p->id, 1, 0, 0, 0, NULL, -1);
+    g_free(t);
+    g_object_unref(v);
+}
+
+static void paste_image(page_t *p, int64_t fd, int32_t len)
+{
+    if (len <= 0)
+        return;
+    uint64_t at = peos_shm_view(fd, 0, 0, (uint64_t)len, PEOS_PROT_READ, 0);
+    if (!at || at == (uint64_t)-1)
+        return;
+    GBytes *png = g_bytes_new((const void *)(uintptr_t)at, (gsize)len);
+    (void)peos_munmap(at, (uint64_t)len);
+    webkit_web_view_call_async_javascript_function(p->web_view, k_paste_taken, -1, NULL, "peos-paste", NULL, NULL,
+                                                   on_paste_taken, NULL);
+    wpe_display_peos_set_input_view(WPE_DISPLAY_PEOS(g_display), p->view);
+    wpe_display_peos_paste_image(WPE_DISPLAY_PEOS(g_display), png);
+    g_bytes_unref(png);
+}
+
 // ---- the right button's menu: the app's own (PEOS_WV_MENU) ----
 
 // What a menu waits for from the page's process: the text chosen, or what a
@@ -367,6 +415,25 @@ static void on_can_cut(GObject *o, GAsyncResult *r, gpointer a) { menu_can(o, r,
 static void on_can_copy(GObject *o, GAsyncResult *r, gpointer a) { menu_can(o, r, a, PEOS_WV_MENU_CAN_COPY); }
 static void on_can_paste(GObject *o, GAsyncResult *r, gpointer a) { menu_can(o, r, a, PEOS_WV_MENU_CAN_PASTE); }
 
+// Whether the field may take a picture: rich text, or a textarea, whose
+// page may listen for one (GitHub's); a line of text does not.
+static const char k_menu_picture[] =
+    "(() => { let e = document.activeElement;"
+    " while (e && e.shadowRoot && e.shadowRoot.activeElement) e = e.shadowRoot.activeElement;"
+    " return !!e && (e.isContentEditable || e.tagName === 'TEXTAREA'); })()";
+
+static void on_menu_picture(GObject *object, GAsyncResult *result, gpointer data)
+{
+    menu_ask_t *a = data;
+    JSCValue *v = webkit_web_view_evaluate_javascript_finish(WEBKIT_WEB_VIEW(object), result, NULL);
+    if (v) {
+        if (jsc_value_to_boolean(v))
+            a->flags |= PEOS_WV_MENU_PASTE_IMAGE;
+        g_object_unref(v);
+    }
+    menu_part(a);
+}
+
 // The page had its contextmenu event and did not keep it (WebKit tells only
 // then). TRUE: WebKit shows no menu of its own.
 static gboolean on_context_menu(WebKitWebView *web_view, WebKitContextMenu *menu, WebKitHitTestResult *hit, gpointer data)
@@ -397,7 +464,8 @@ static gboolean on_context_menu(WebKitWebView *web_view, WebKitContextMenu *menu
     a->waits = 1;
     if (webkit_hit_test_result_context_is_editable(hit)) {
         a->flags |= PEOS_WV_MENU_FIELD;
-        a->waits += 5;
+        a->waits += 6;
+        webkit_web_view_evaluate_javascript(web_view, k_menu_picture, -1, "peos-menu", NULL, NULL, on_menu_picture, a);
         webkit_web_view_can_execute_editing_command(web_view, WEBKIT_EDITING_COMMAND_UNDO, NULL, on_can_undo, a);
         webkit_web_view_can_execute_editing_command(web_view, WEBKIT_EDITING_COMMAND_REDO, NULL, on_can_redo, a);
         webkit_web_view_can_execute_editing_command(web_view, WEBKIT_EDITING_COMMAND_CUT, NULL, on_can_cut, a);
@@ -867,12 +935,16 @@ static gboolean on_channel(int fd, GIOCondition cond, gpointer data)
             return G_SOURCE_CONTINUE;
         if (r < 0)
             exit(0);   // the app closed the channel: the pages end with it
+        peos_webview_msg_t m;
+        memset(&m, 0, sizeof(m));
+        if (cm.len >= sizeof(m))
+            memcpy(&m, buf, sizeof(m));
+        if (m.type == PEOS_WV_PASTE_IMAGE && cm.nfds && page_by_id(m.view))
+            paste_image(page_by_id(m.view), cm.fds[0].fd, m.v[0]);
         for (uint32_t i = 0; i < cm.nfds; i++)
             (void)peos_fclose((uint64_t)cm.fds[i].fd);
-        if (cm.len < sizeof(peos_webview_msg_t))
+        if (cm.len < sizeof(m))
             continue;
-        peos_webview_msg_t m;
-        memcpy(&m, buf, sizeof(m));
         uint32_t tl = m.text_len;
         if (tl > cm.len - sizeof(m))
             tl = cm.len - (uint32_t)sizeof(m);
