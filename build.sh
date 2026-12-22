@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # WebKit (WPE) for PeOS: Pegasus's new engine (docs/webkit-port-plan.md).
-# The release tarball, checked, unpacked in a Linux folder (546 MB, never in
-# git: $PEOS_WEBKIT_DIR, ~/.cache/peos-webkit by default), PeOS's changes as
-# patches (userland/ports/webkit/patches/), built with CMake and Ninja and
+# On Linux (WSL too) and on macOS. The release tarball, checked, unpacked
+# (546 MB, never in git: $PEOS_WEBKIT_DIR, by default ~/.cache/peos-webkit,
+# on a Mac PeOS's build/webkit-work), PeOS's changes as patches (userland/ports/webkit/patches/), built with CMake and Ninja and
 # the PeOS toolchain against Atlas's packages (tools/atlas/build_package.sh:
 # ICU, GLib, libsoup...).
 #
 #   userland/ports/webkit/build.sh fetch   the tarball, unpacked, its tree under git (tag upstream)
+#   userland/ports/webkit/build.sh packages  Atlas's packages WebKit links, those missing
 #   userland/ports/webkit/build.sh patch   the tree back to upstream, then patches/*.patch on it
 #   userland/ports/webkit/build.sh save    the tree's changes into patches/0001-peos.patch
 #   userland/ports/webkit/build.sh jsc     JavaScriptCore alone (PORT=JSCOnly): build/webkit/jsc
@@ -33,15 +34,22 @@ else                                                # the public copy, beside a 
         { echo "webkit: no PeOS checkout: set PEOS_DIR (see docs/BUILDING.md)"; exit 1; }
 fi
 [ -f "$ROOT/kernel/main.c" ] || { echo "webkit: $ROOT is not a PeOS checkout (PEOS_DIR)"; exit 1; }
-WK="${PEOS_WEBKIT_DIR:-$HOME/.cache/peos-webkit}"
+. "$ROOT/tools/host_tools.sh"
+# WebKit's headers need a disk that tells String.h from string.h: on a Mac
+# the home usually does not, so the work goes beside PeOS's own build.
+case "$(uname -s)" in
+    Darwin) WK="${PEOS_WEBKIT_DIR:-$ROOT/build/webkit-work}" ;;
+    *) WK="${PEOS_WEBKIT_DIR:-$HOME/.cache/peos-webkit}" ;;
+esac
 OUT="$ROOT/build/webkit"
 TC="$ROOT/build/toolchain/peos/bin"
 SYSROOT="$ROOT/build/peos-sysroot"
 # A JavaScriptCore unified source takes up to 2 GB to compile: one job
 # per 2 GB of RAM, or the machine runs out of memory (WSL hung at 20 jobs).
-mem_jobs=$(( $(awk '/MemTotal/ {print $2}' /proc/meminfo) / 2097152 ))
+mem_jobs=$(( $(host_mem_kb) / 2097152 ))
 [ "$mem_jobs" -ge 1 ] || mem_jobs=1
-JOBS="${JOBS:-$(( mem_jobs < $(nproc) ? mem_jobs : $(nproc) ))}"
+cpus=$(host_cpus)
+JOBS="${JOBS:-$(( mem_jobs < cpus ? mem_jobs : cpus ))}"
 
 VER=2.54.5
 NAME=wpewebkit-$VER
@@ -49,17 +57,54 @@ SHA256=f9b8bad19d2873a5a433b2d69877319ad1d910cb10fce7d35e2ae8ac42f6f77c
 URL=https://wpewebkit.org/releases/$NAME.tar.xz
 SRC="$WK/src/$NAME"
 
-git_src() { git -C "$SRC" -c user.name=peos -c user.email=peos@localhost "$@"; }
+git_src() { git -C "$SRC" -c core.autocrlf=false -c core.safecrlf=false -c user.name=peos -c user.email=peos@localhost "$@"; }
 
 fetch() {
     mkdir -p "$WK/dl" "$WK/src"
     local f="$WK/dl/$NAME.tar.xz"
     [ -f "$f" ] || { curl -sSLf "$URL" -o "$f.part" && mv "$f.part" "$f"; }
-    echo "$SHA256  $f" | sha256sum -c - >/dev/null || { rm -f "$f"; echo "webkit: $NAME.tar.xz: wrong SHA-256 (removed)"; exit 1; }
+    echo "$SHA256  $f" | sha256_check || { rm -f "$f"; echo "webkit: $NAME.tar.xz: wrong SHA-256 (removed)"; exit 1; }
     rm -rf "$SRC" && tar -xJf "$f" -C "$WK/src"
     git_src init -q && git_src add -A && git_src commit -q -m "$NAME" && git_src tag upstream
     printf '__pycache__/\n*.pyc\n' >> "$SRC/.git/info/exclude"   # the build's Python caches
     echo "webkit: $NAME in $SRC"
+}
+
+# Atlas's packages WebKit links, those not built yet: a line at a time,
+# each line's together (they need only the lines before).
+packages() {
+    host_tools_missing meson ninja pkg-config cmake python3 || exit 1
+    mkdir -p "$WK/logs"
+    local line r bad=0
+    while read -r line; do
+        local pids=() names=()
+        for r in $line; do
+            ls "$ROOT/build/packages/out/$r"/*/"$r"-*.tar.gz >/dev/null 2>&1 && continue
+            JOBS=4 bash "$ROOT/tools/atlas/build_package.sh" "$ROOT/packages/recipes/$r" > "$WK/logs/package-$r.txt" 2>&1 </dev/null &
+            pids[${#pids[@]}]=$!
+            names[${#names[@]}]=$r
+        done
+        local i=0
+        while [ $i -lt ${#pids[@]} ]; do
+            if wait "${pids[$i]}"; then echo "webkit: package ${names[$i]}"
+            else echo "webkit: package ${names[$i]} FAILED ($WK/logs/package-${names[$i]}.txt)"; bad=1; fi
+            i=$((i + 1))
+        done
+        [ "$bad" = 0 ] || exit 1
+    done <<EOF
+libffi pcre2 zlib icu
+openssl nghttp2 libpsl sqlite
+libjpeg-turbo libwebp expat freetype
+libgpg-error libtasn1 xkbcommon opus
+libvpx libxml2 libpng glib
+mesa harfbuzz fontconfig libgcrypt
+libxslt libsrtp glib-networking libsoup
+gstreamer libepoxy
+gst-plugins-base
+libnice gst-plugins-good
+gst-plugins-bad
+EOF
+    echo "webkit: every package is there"
 }
 
 patch_tree() {
@@ -93,7 +138,8 @@ put() {
 }
 
 toolchain() {
-    mkdir -p "$WK"
+    host_tools_missing ninja pkg-config cmake python3 perl ruby gperf glib-compile-resources || exit 1
+    mkdir -p "$WK/logs"
     # The toolchain, the sysroot and Atlas's packages copied into a Linux
     # folder (rsync: what changed): under WSL every file read from /mnt/e
     # is slow, and a compile of WebKit reads hundreds; pkg-config over
@@ -236,6 +282,9 @@ webkit() {
     toolchain
     host_tools
     local b="$WK/build-wpe"
+    # LIBEXEC_INSTALL_DIR has its type: without one CMake makes it a path of
+    # this machine, and on a Mac (/System, a disk that does not tell the
+    # case) it came out as /System/webkit, which PeOS does not have
     local args=(-G Ninja -DCMAKE_TOOLCHAIN_FILE="$WK/toolchain.cmake" -DCMAKE_BUILD_TYPE=Release
         -DPORT=WPE -DUSE_THIN_ARCHIVES=OFF -DDEVELOPER_MODE=OFF
         -DENABLE_DOCUMENTATION=OFF -DENABLE_INTROSPECTION=OFF -DENABLE_JOURNALD_LOG=OFF
@@ -248,7 +297,7 @@ webkit() {
         -DUSE_ATK=OFF -DUSE_FLITE=OFF -DUSE_GBM=OFF -DUSE_LIBDRM=OFF -DUSE_LIBBACKTRACE=OFF -DUSE_LIBHYPHEN=OFF
         -DUSE_SYSPROF_CAPTURE=OFF -DUSE_SYSTEM_UNIFDEF=ON -DUSE_AVIF=OFF -DUSE_JPEGXL=OFF -DUSE_LCMS=OFF
         -DUSE_WOFF2=OFF -DUSE_GSTREAMER=ON -DUSE_GSTREAMER_GL=OFF
-        -DUSE_GSTREAMER_WEBRTC=ON -DUSE_GSTREAMER_MPEGTS=OFF -DLIBEXEC_INSTALL_DIR=/system/webkit
+        -DUSE_GSTREAMER_WEBRTC=ON -DUSE_GSTREAMER_MPEGTS=OFF -DLIBEXEC_INSTALL_DIR:STRING=/system/webkit
         -DCMAKE_CXX_STANDARD_LIBRARIES="$(link_tail)")
     if [ ! -f "$b/build.ninja" ] || [ "$(cat "$b/.peos-args" 2>/dev/null)" != "${args[*]}" ]; then
         cmake -S "$SRC" -B "$b" "${args[@]}"
@@ -325,6 +374,7 @@ jstests() {
 
 case "${1:-jsc}" in
     fetch) fetch ;;
+    packages) packages ;;
     patch) patch_tree ;;
     save) save ;;
     jsc) jsc ;;
@@ -332,5 +382,5 @@ case "${1:-jsc}" in
     webkit) webkit ;;
     wpecheck) wpecheck ;;
     webview) webview ;;
-    *) echo "usage: $0 fetch|patch|save|jsc|jstests|webkit|wpecheck|webview"; exit 1 ;;
+    *) echo "usage: $0 fetch|packages|patch|save|jsc|jstests|webkit|wpecheck|webview"; exit 1 ;;
 esac

@@ -19,9 +19,8 @@ PeOS's private tree, and this repository is to read. With PeOS's tree:
 ```
 cd peos
 make                                        # the toolchain, the kernel and the system
-# WebKit's libraries, as packages (tools/atlas/build_package.sh): icu, glib,
-# libsoup, harfbuzz, fontconfig, libxml2, libxslt, libpng, libjpeg-turbo,
-# libwebp, ...
+sh tools/host_tools.sh                      # Meson, Ninja, pkg-config and Bison 3, where missing
+./build.sh packages                         # (this port's) WebKit's libraries, those not built yet
 ```
 
 Inside PeOS this port is `userland/ports/webkit`. This repository has the
@@ -32,8 +31,11 @@ same files at its top: next to a PeOS checkout (`../peos`), or with
 PEOS_DIR=/path/to/peos ./build.sh jsc
 ```
 
-Build on Linux (WSL works). CMake, Ninja, Ruby, Perl, Python 3, gperf and
-`unifdef` are needed on the host.
+Build on Linux (WSL works) or on macOS (Apple Silicon, 16 GB). CMake, Ruby,
+Perl, Python 3, gperf and GLib's `glib-compile-resources` are needed on the
+host; Meson, Ninja, pkg-config and a recent Bison come from PeOS's
+`tools/host_tools.sh`, in `~/.cache/peos-tools`, nothing installed in the
+system. On a Mac the disk with PeOS's tree must tell upper from lower case.
 
 ## 2. JavaScriptCore
 
@@ -44,8 +46,9 @@ Build on Linux (WSL works). CMake, Ninja, Ruby, Perl, Python 3, gperf and
 JSC_JIT=0 ./build.sh jsc   # the interpreter (LLInt) only
 ```
 
-The release and the build go to `~/.cache/peos-webkit` (`PEOS_WEBKIT_DIR`
-to choose another folder): about 550 MB of sources, a few GB of build. The
+The release and the build go to `~/.cache/peos-webkit`, on a Mac to
+`build/webkit-work` in PeOS's tree (`PEOS_WEBKIT_DIR` to choose another
+folder): about 550 MB of sources, a few GB of build. The
 first build takes about an hour. A JavaScriptCore source can take 2 GB to
 compile: `build.sh` runs one job per 2 GB of RAM (`JOBS` to choose).
 
