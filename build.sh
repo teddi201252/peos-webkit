@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+#!/bin/sh
 # WebKit (WPE) for PeOS: Pegasus's new engine (docs/webkit-port-plan.md).
 # On Linux (WSL too) and on macOS. The release tarball, checked, unpacked
 # (546 MB, never in git: $PEOS_WEBKIT_DIR, by default ~/.cache/peos-webkit,
@@ -20,10 +20,14 @@
 # The same file is at the top of the public repository peos-webkit: there
 # PEOS_DIR names a PeOS checkout (by default ../peos, beside it), whose
 # toolchain and Atlas packages the build uses.
-set -euo pipefail
+set -eu
+# shellcheck disable=SC3040
+(set -o pipefail) 2>/dev/null && set -o pipefail
 # Under WSL the PATH has Windows's folders too (/mnt/c/...): CMake looks
 # for every program there, one slow read after another.
-PATH="$(printf '%s' "$PATH" | tr ':' '\n' | grep -v '^/mnt/' | paste -sd: -)"
+case "$PATH" in
+    */mnt/*) PATH="$(printf '%s' "$PATH" | tr ':' '\n' | grep -v '^/mnt/' | paste -sd: -)" ;;
+esac
 PORT="$(cd "$(dirname "$0")" && pwd)"   # this file and patches/
 if [ -n "${PEOS_DIR:-}" ]; then
     ROOT="$(cd "$PEOS_DIR" && pwd)"
@@ -75,20 +79,18 @@ fetch() {
 packages() {
     host_tools_missing meson ninja pkg-config cmake python3 || exit 1
     mkdir -p "$WK/logs"
-    local line r bad=0
+    local line r p started bad=0
     while read -r line; do
-        local pids=() names=()
+        started=""
         for r in $line; do
             ls "$ROOT/build/packages/out/$r"/*/"$r"-*.tar.gz >/dev/null 2>&1 && continue
-            JOBS=4 bash "$ROOT/tools/atlas/build_package.sh" "$ROOT/packages/recipes/$r" > "$WK/logs/package-$r.txt" 2>&1 </dev/null &
-            pids[${#pids[@]}]=$!
-            names[${#names[@]}]=$r
+            JOBS=4 sh "$ROOT/tools/atlas/build_package.sh" "$ROOT/packages/recipes/$r" > "$WK/logs/package-$r.txt" 2>&1 </dev/null &
+            started="$started $!:$r"
         done
-        local i=0
-        while [ $i -lt ${#pids[@]} ]; do
-            if wait "${pids[$i]}"; then echo "webkit: package ${names[$i]}"
-            else echo "webkit: package ${names[$i]} FAILED ($WK/logs/package-${names[$i]}.txt)"; bad=1; fi
-            i=$((i + 1))
+        for p in $started; do
+            r="${p#*:}"
+            if wait "${p%%:*}"; then echo "webkit: package $r"
+            else echo "webkit: package $r FAILED ($WK/logs/package-$r.txt)"; bad=1; fi
         done
         [ "$bad" = 0 ] || exit 1
     done <<EOF
@@ -252,17 +254,17 @@ jsc() {
     local jit=ON
     [ "${JSC_JIT:-1}" = 0 ] && jit=OFF
     local b="$WK/build-jsc"
-    local args=(-G Ninja -DCMAKE_TOOLCHAIN_FILE="$WK/toolchain.cmake" -DCMAKE_BUILD_TYPE=Release
-        -DPORT=JSCOnly -DENABLE_STATIC_JSC=ON -DUSE_THIN_ARCHIVES=OFF -DDEVELOPER_MODE=OFF -DEVENT_LOOP_TYPE=Generic
-        -DENABLE_JIT=$jit -DENABLE_DFG_JIT=$jit -DENABLE_FTL_JIT=$jit -DENABLE_WEBASSEMBLY=$jit
-        -DENABLE_WEBASSEMBLY_BBQJIT=$jit -DENABLE_WEBASSEMBLY_OMGJIT=$jit
-        -DENABLE_API_TESTS=OFF -DENABLE_TOOLS=OFF -DUSE_SYSTEM_MALLOC=OFF
-        -DCMAKE_CXX_STANDARD_LIBRARIES="$(icu_data)")
+    set -- -G Ninja -DCMAKE_TOOLCHAIN_FILE="$WK/toolchain.cmake" -DCMAKE_BUILD_TYPE=Release \
+        -DPORT=JSCOnly -DENABLE_STATIC_JSC=ON -DUSE_THIN_ARCHIVES=OFF -DDEVELOPER_MODE=OFF -DEVENT_LOOP_TYPE=Generic \
+        -DENABLE_JIT=$jit -DENABLE_DFG_JIT=$jit -DENABLE_FTL_JIT=$jit -DENABLE_WEBASSEMBLY=$jit \
+        -DENABLE_WEBASSEMBLY_BBQJIT=$jit -DENABLE_WEBASSEMBLY_OMGJIT=$jit \
+        -DENABLE_API_TESTS=OFF -DENABLE_TOOLS=OFF -DUSE_SYSTEM_MALLOC=OFF \
+        -DCMAKE_CXX_STANDARD_LIBRARIES="$(icu_data)"
     # Configuring takes ~10 minutes: only when the options change (ninja
     # itself reruns CMake when a CMakeLists.txt changes).
-    if [ ! -f "$b/build.ninja" ] || [ "$(cat "$b/.peos-args" 2>/dev/null)" != "${args[*]}" ]; then
-        cmake -S "$SRC" -B "$b" "${args[@]}"
-        echo "${args[*]}" > "$b/.peos-args"
+    if [ ! -f "$b/build.ninja" ] || [ "$(cat "$b/.peos-args" 2>/dev/null)" != "$*" ]; then
+        cmake -S "$SRC" -B "$b" "$@"
+        echo "$*" > "$b/.peos-args"
     fi
     cmake --build "$b" -j "$JOBS" --target jsc
     mkdir -p "$OUT"
@@ -285,26 +287,37 @@ webkit() {
     # LIBEXEC_INSTALL_DIR has its type: without one CMake makes it a path of
     # this machine, and on a Mac (/System, a disk that does not tell the
     # case) it came out as /System/webkit, which PeOS does not have
-    local args=(-G Ninja -DCMAKE_TOOLCHAIN_FILE="$WK/toolchain.cmake" -DCMAKE_BUILD_TYPE=Release
-        -DPORT=WPE -DUSE_THIN_ARCHIVES=OFF -DDEVELOPER_MODE=OFF
-        -DENABLE_DOCUMENTATION=OFF -DENABLE_INTROSPECTION=OFF -DENABLE_JOURNALD_LOG=OFF
-        -DENABLE_WPE_PLATFORM=ON -DENABLE_WPE_PLATFORM_DRM=OFF -DENABLE_WPE_PLATFORM_WAYLAND=OFF
-        -DENABLE_WPE_PLATFORM_HEADLESS=ON -DENABLE_WPE_PLATFORM_PEOS=ON -DENABLE_WPE_LEGACY_API=OFF -DENABLE_WPE_QT_API=OFF
-        -DENABLE_VIDEO=ON -DENABLE_WEB_AUDIO=ON -DENABLE_MEDIA_SOURCE=ON -DENABLE_MEDIA_STREAM=ON
-        -DENABLE_MEDIA_RECORDER=OFF -DENABLE_WEB_RTC=ON -DENABLE_WEB_CODECS=OFF -DENABLE_ENCRYPTED_MEDIA=OFF -DENABLE_WEBGL=ON -DENABLE_GPU_PROCESS=OFF
-        -DENABLE_WEBDRIVER=OFF -DENABLE_SPELLCHECK=OFF -DENABLE_SPEECH_SYNTHESIS=OFF -DENABLE_GAMEPAD=OFF
-        -DENABLE_BUBBLEWRAP_SANDBOX=OFF -DENABLE_MINIBROWSER=OFF -DENABLE_API_TESTS=OFF -DENABLE_LAYOUT_TESTS=OFF
-        -DUSE_ATK=OFF -DUSE_FLITE=OFF -DUSE_GBM=OFF -DUSE_LIBDRM=OFF -DUSE_LIBBACKTRACE=OFF -DUSE_LIBHYPHEN=OFF
-        -DUSE_SYSPROF_CAPTURE=OFF -DUSE_SYSTEM_UNIFDEF=ON -DUSE_AVIF=OFF -DUSE_JPEGXL=OFF -DUSE_LCMS=OFF
-        -DUSE_WOFF2=OFF -DUSE_GSTREAMER=ON -DUSE_GSTREAMER_GL=OFF
-        -DUSE_GSTREAMER_WEBRTC=ON -DUSE_GSTREAMER_MPEGTS=OFF -DLIBEXEC_INSTALL_DIR:STRING=/system/webkit
-        -DCMAKE_CXX_STANDARD_LIBRARIES="$(link_tail)")
-    if [ ! -f "$b/build.ninja" ] || [ "$(cat "$b/.peos-args" 2>/dev/null)" != "${args[*]}" ]; then
-        cmake -S "$SRC" -B "$b" "${args[@]}"
-        echo "${args[*]}" > "$b/.peos-args"
+    set -- -G Ninja -DCMAKE_TOOLCHAIN_FILE="$WK/toolchain.cmake" -DCMAKE_BUILD_TYPE=Release \
+        -DPORT=WPE -DUSE_THIN_ARCHIVES=OFF -DDEVELOPER_MODE=OFF \
+        -DENABLE_DOCUMENTATION=OFF -DENABLE_INTROSPECTION=OFF -DENABLE_JOURNALD_LOG=OFF \
+        -DENABLE_WPE_PLATFORM=ON -DENABLE_WPE_PLATFORM_DRM=OFF -DENABLE_WPE_PLATFORM_WAYLAND=OFF \
+        -DENABLE_WPE_PLATFORM_HEADLESS=ON -DENABLE_WPE_PLATFORM_PEOS=ON -DENABLE_WPE_LEGACY_API=OFF -DENABLE_WPE_QT_API=OFF \
+        -DENABLE_VIDEO=ON -DENABLE_WEB_AUDIO=ON -DENABLE_MEDIA_SOURCE=ON -DENABLE_MEDIA_STREAM=ON \
+        -DENABLE_MEDIA_RECORDER=OFF -DENABLE_WEB_RTC=ON -DENABLE_WEB_CODECS=OFF -DENABLE_ENCRYPTED_MEDIA=OFF -DENABLE_WEBGL=ON -DENABLE_GPU_PROCESS=OFF \
+        -DENABLE_WEBDRIVER=OFF -DENABLE_SPELLCHECK=OFF -DENABLE_SPEECH_SYNTHESIS=OFF -DENABLE_GAMEPAD=OFF \
+        -DENABLE_BUBBLEWRAP_SANDBOX=OFF -DENABLE_MINIBROWSER=OFF -DENABLE_API_TESTS=OFF -DENABLE_LAYOUT_TESTS=OFF \
+        -DUSE_ATK=OFF -DUSE_FLITE=OFF -DUSE_GBM=OFF -DUSE_LIBDRM=OFF -DUSE_LIBBACKTRACE=OFF -DUSE_LIBHYPHEN=OFF \
+        -DUSE_SYSPROF_CAPTURE=OFF -DUSE_SYSTEM_UNIFDEF=ON -DUSE_AVIF=OFF -DUSE_JPEGXL=OFF -DUSE_LCMS=OFF \
+        -DUSE_WOFF2=OFF -DUSE_GSTREAMER=ON -DUSE_GSTREAMER_GL=OFF \
+        -DUSE_GSTREAMER_WEBRTC=ON -DUSE_GSTREAMER_MPEGTS=OFF -DLIBEXEC_INSTALL_DIR:STRING=/system/webkit \
+        -DCMAKE_CXX_STANDARD_LIBRARIES="$(link_tail)"
+    if [ ! -f "$b/build.ninja" ] || [ "$(cat "$b/.peos-args" 2>/dev/null)" != "$*" ]; then
+        cmake -S "$SRC" -B "$b" "$@"
+        echo "$*" > "$b/.peos-args"
     fi
     # -k 0: on past the errors, all of them seen in one turn
     cmake --build "$b" -j "$JOBS" ${WEBKIT_TARGETS:+--target $WEBKIT_TARGETS} -- -k "${NINJA_KEEP_GOING:-0}"
+}
+
+# replace <text> <from> <to>: every <from> in <text>
+replace() {
+    local rest="$1" out=""
+    while :; do
+        case "$rest" in *"$2"*) ;; *) break ;; esac
+        out="$out${rest%%"$2"*}$3"
+        rest="${rest#*"$2"}"
+    done
+    printf '%s\n' "$out$rest"
 }
 
 # make test-wpe's app (tests/webkit/wpecheck): WebKit's UIProcess in a
@@ -324,8 +337,8 @@ wpecheck() {
     local cmd main="Source/WebKit/CMakeFiles/WebProcess.dir/WebProcess/EntryPoint/unix/WebProcessMain.cpp.o"
     cmd="$(cd "$b" && ninja -t commands bin/WPEWebProcess | tail -1)"
     case "$cmd" in *"$main"*) ;; *) echo "webkit: WPEWebProcess's link has no $main"; exit 1 ;; esac
-    cmd="${cmd//$main/$b/wpecheck.o}"
-    cmd="${cmd//-o bin\/WPEWebProcess/-o bin/wpecheck}"
+    cmd="$(replace "$cmd" "$main" "$b/wpecheck.o")"
+    cmd="$(replace "$cmd" "-o bin/WPEWebProcess" "-o bin/wpecheck")"
     (cd "$b" && eval "$cmd")
     "$TC/x86_64-peos-strip" -o "$OUT/wpecheck" "$b/bin/wpecheck"
     echo "webkit: build/webkit/wpecheck ($(du -h "$OUT/wpecheck" | cut -f1)); its processes: build.sh webview"
@@ -342,20 +355,20 @@ webview() {
     local inc="$WK/wpe-install/usr/local/include/wpe-webkit-2.0"
     rm -rf "$WK/wpe-install"
     DESTDIR="$WK/wpe-install" cmake --install "$b" --component Development > "$WK/logs/wpe-install.txt"
-    local flags=(-I"$inc" -I"$inc/wpe-platform" $("$WK/pkg-config" --cflags gio-2.0 libsoup-3.0 xkbcommon))
-    "$WK/peos-gcc" -O2 -std=gnu11 -Wall -c "$PORT/webview/webview.c" -o "$b/webview.o" "${flags[@]}"
+    set -- -I"$inc" -I"$inc/wpe-platform" $("$WK/pkg-config" --cflags gio-2.0 libsoup-3.0 xkbcommon)
+    "$WK/peos-gcc" -O2 -std=gnu11 -Wall -c "$PORT/webview/webview.c" -o "$b/webview.o" "$@"
     "$WK/peos-g++" -O2 -c "$PORT/webview/main.cpp" -o "$b/webview-main.o"
     # GStreamer's plugins registered in the WebProcess, and PeOS's sound
-    local gflags=($("$WK/pkg-config" --cflags gstreamer-1.0 gstreamer-audio-1.0 gstreamer-video-1.0 gstreamer-base-1.0))
-    "$WK/peos-gcc" -O2 -std=gnu11 -Wall -c "$PORT/gst/plugins.c" -o "$b/peos-gst-plugins.o" "${gflags[@]}"
+    set -- $("$WK/pkg-config" --cflags gstreamer-1.0 gstreamer-audio-1.0 gstreamer-video-1.0 gstreamer-base-1.0)
+    "$WK/peos-gcc" -O2 -std=gnu11 -Wall -c "$PORT/gst/plugins.c" -o "$b/peos-gst-plugins.o" "$@"
     "$WK/peos-gcc" -O2 -std=gnu11 -Wall -DGST_PLUGIN_BUILD_STATIC -c "$PORT/gst/peosaudiosink.c" \
-        -o "$b/peos-gst-audiosink.o" "${gflags[@]}"
-    "$WK/peos-gcc" -O2 -std=gnu11 -Wall -DGST_PLUGIN_BUILD_STATIC -c "$PORT/gst/peossrc.c" -o "$b/peos-gst-src.o" "${gflags[@]}"
+        -o "$b/peos-gst-audiosink.o" "$@"
+    "$WK/peos-gcc" -O2 -std=gnu11 -Wall -DGST_PLUGIN_BUILD_STATIC -c "$PORT/gst/peossrc.c" -o "$b/peos-gst-src.o" "$@"
     local cmd main="Source/WebKit/CMakeFiles/WebProcess.dir/WebProcess/EntryPoint/unix/WebProcessMain.cpp.o"
     cmd="$(cd "$b" && ninja -t commands bin/WPEWebProcess | tail -1)"
     case "$cmd" in *"$main"*) ;; *) echo "webkit: WPEWebProcess's link has no $main"; exit 1 ;; esac
-    cmd="${cmd//$main/$b/webview-main.o $b/webview.o $b/peos-gst-plugins.o $b/peos-gst-audiosink.o $b/peos-gst-src.o}"
-    cmd="${cmd//-o bin\/WPEWebProcess/-o bin/webkit}"
+    cmd="$(replace "$cmd" "$main" "$b/webview-main.o $b/webview.o $b/peos-gst-plugins.o $b/peos-gst-audiosink.o $b/peos-gst-src.o")"
+    cmd="$(replace "$cmd" "-o bin/WPEWebProcess" "-o bin/webkit")"
     (cd "$b" && eval "$cmd")
     "$TC/x86_64-peos-strip" -o "$OUT/webkit" "$b/bin/webkit"
     echo "webkit: build/webkit/webkit ($(du -h "$OUT/webkit" | cut -f1)): webview, WPEWebProcess, WPENetworkProcess"
