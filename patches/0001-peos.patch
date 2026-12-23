@@ -11,6 +11,30 @@ index 981edf67..278bc37a 100644
      # Resolve the SDK and pin tools before the call to project().
      include(WebKitXcodeSDK)
  endif ()
+diff --git a/Source/JavaScriptCore/generator/Section.rb b/Source/JavaScriptCore/generator/Section.rb
+index e04977af..70c9532a 100644
+--- a/Source/JavaScriptCore/generator/Section.rb
++++ b/Source/JavaScriptCore/generator/Section.rb
+@@ -53,6 +53,10 @@ class Section
+   end
+ 
+   def sort!
++      # Between two equals the order of the list: Ruby's sort leaves it to the
++      # machine's qsort, and the bytecodes changed with who built them.
++      place = {}
++      @opcodes.each_with_index { |opcode, i| place[opcode] = i }
+       @opcodes = @opcodes.sort { |a, b|
+           result = nil
+           if a.checkpoints or b.checkpoints
+@@ -65,7 +69,7 @@ class Section
+           else
+               result = a.metadata.empty? ? b.metadata.empty? ? 0 : 1 : -1 
+           end
+-          result
++          result == 0 ? place[a] <=> place[b] : result
+       }
+   end
+ 
 diff --git a/Source/JavaScriptCore/jit/ExecutableAllocator.cpp b/Source/JavaScriptCore/jit/ExecutableAllocator.cpp
 index c9e3589b..f481b4bb 100644
 --- a/Source/JavaScriptCore/jit/ExecutableAllocator.cpp
