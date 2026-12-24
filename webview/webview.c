@@ -1054,6 +1054,12 @@ int webview_main(int argc, char **argv)
     }
     char *site_data = g_build_filename(data, "data", NULL);
     g_session = webkit_network_session_new(site_data, cache);
+    // WebKit keeps the cookies in memory unless told a file: without it every
+    // login kept in one was gone when the browser closed
+    char *cookies = g_build_filename(site_data, "cookies.sqlite", NULL);
+    webkit_cookie_manager_set_persistent_storage(webkit_network_session_get_cookie_manager(g_session), cookies,
+                                                 WEBKIT_COOKIE_PERSISTENT_STORAGE_SQLITE);
+    g_free(cookies);
     g_free(site_data);
     g_free(cache);
     g_free(conf);

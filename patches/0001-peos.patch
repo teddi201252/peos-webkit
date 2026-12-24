@@ -681,6 +681,23 @@ index a376be92..f0c1200a 100644
  #endif
      PlatformRegisters* m_platformRegisters { nullptr };
      unsigned m_suspendCount { 0 };
+diff --git a/Source/WTF/wtf/glib/RunLoopSourcePriority.h b/Source/WTF/wtf/glib/RunLoopSourcePriority.h
+index 768b21d3..87888992 100644
+--- a/Source/WTF/wtf/glib/RunLoopSourcePriority.h
++++ b/Source/WTF/wtf/glib/RunLoopSourcePriority.h
+@@ -70,7 +70,11 @@ enum RunLoopSourcePriority {
+     MemoryPressureHandlerTimer = -10,
+ 
+     JavascriptTimer = 10,
+-    MainThreadSharedTimer = 10,
++
++    // As the dispatcher (GTK has them equal too), not under it: when a frame
++    // takes longer than the time to the next one (a page drawn on the CPU), the
++    // display's message is always waiting, and the page's timers and tasks never ran.
++    MainThreadSharedTimer = 0,
+ 
+     ReleaseUnusedResourcesTimer = 0,
+ 
 diff --git a/Source/WTF/wtf/linux/CurrentProcessMemoryStatus.cpp b/Source/WTF/wtf/linux/CurrentProcessMemoryStatus.cpp
 index 9dd80c24..269d4e1e 100644
 --- a/Source/WTF/wtf/linux/CurrentProcessMemoryStatus.cpp
@@ -1201,6 +1218,22 @@ index 93a8e71c..5265060d 100644
      static NeverDestroyed<String> platformName = [] {
          struct utsname osname;
          return uname(&osname) >= 0 ? makeString(unsafeSpan(osname.sysname), " "_s, unsafeSpan(osname.machine)) : emptyString();
+diff --git a/Source/WebCore/platform/glib/UserAgentGLib.cpp b/Source/WebCore/platform/glib/UserAgentGLib.cpp
+index 582eb782..b47da057 100644
+--- a/Source/WebCore/platform/glib/UserAgentGLib.cpp
++++ b/Source/WebCore/platform/glib/UserAgentGLib.cpp
+@@ -113,7 +113,10 @@ static String buildUserAgentString(const UserAgentQuirks& quirks)
+         //
+         // But beware, because some websites also discriminate against high Safari versions.
+         // https://webkit.org/b/284775
+-        uaString.append("Version/60.5 "_s);
++        //
++        // PeOS: Safari's own number. platform.js (Discord has it) takes a version
++        // over 45 for a false one and says "Safari 11", and Discord's voice wants 13.
++        uaString.append("Version/26.0 "_s);
+ 
+     if (chassisType() == WTF::ChassisType::Mobile)
+         uaString.append("Mobile "_s);
 diff --git a/Source/WebCore/platform/graphics/gstreamer/MediaPlayerPrivateGStreamer.cpp b/Source/WebCore/platform/graphics/gstreamer/MediaPlayerPrivateGStreamer.cpp
 index f8661f7f..46127d49 100644
 --- a/Source/WebCore/platform/graphics/gstreamer/MediaPlayerPrivateGStreamer.cpp
