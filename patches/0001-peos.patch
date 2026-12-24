@@ -63,7 +63,7 @@ index c9e3589b..f481b4bb 100644
      memcpyAtomicIfPossible(dst, src, n);
      g_jscConfig.fixedVMPoolExecutableAllocator->finishWriting(dst, n);
 diff --git a/Source/JavaScriptCore/runtime/JSCBytecodeCacheVersion.cpp b/Source/JavaScriptCore/runtime/JSCBytecodeCacheVersion.cpp
-index 26e825ac..31902513 100644
+index 26e825ac..a376b672 100644
 --- a/Source/JavaScriptCore/runtime/JSCBytecodeCacheVersion.cpp
 +++ b/Source/JavaScriptCore/runtime/JSCBytecodeCacheVersion.cpp
 @@ -39,7 +39,7 @@
@@ -84,6 +84,20 @@ index 26e825ac..31902513 100644
          auto result = ([&] -> std::optional<uint32_t> {
              Dl_info info { };
              if (!dladdr(jsFunctionAddr, &info))
+@@ -154,7 +154,13 @@ uint32_t computeJSCBytecodeCacheVersion()
+         dataLogLnIf(JSCBytecodeCacheVersionInternal::verbose, "Failed to get UUID for JavaScriptCore framework");
+ #else
+         UNUSED_VARIABLE(jsFunctionAddr);
++#if OS(PEOS)
++        // __TIMESTAMP__ is this file's date on the machine that builds: the
++        // build's date is the same everywhere (SOURCE_DATE_EPOCH).
++        static constexpr uint32_t precomputedCacheVersion = SuperFastHash::computeHash(__DATE__ " " __TIME__);
++#else
+         static constexpr uint32_t precomputedCacheVersion = SuperFastHash::computeHash(__TIMESTAMP__);
++#endif
+         cacheVersion.construct(precomputedCacheVersion);
+ #endif
+     });
 diff --git a/Source/JavaScriptCore/runtime/JSCConfig.h b/Source/JavaScriptCore/runtime/JSCConfig.h
 index 10a1baed..fd2f749c 100644
 --- a/Source/JavaScriptCore/runtime/JSCConfig.h
@@ -353,6 +367,29 @@ index 43374cae..374de8fb 100644
  add_library(xdgmime STATIC ${XDGMIME_SOURCES})
  
  if (CMAKE_CXX_BYTE_ORDER STREQUAL "LITTLE_ENDIAN")
+diff --git a/Source/WTF/Scripts/GeneratePreferences.rb b/Source/WTF/Scripts/GeneratePreferences.rb
+index 04cf8389..1cbcfeea 100755
+--- a/Source/WTF/Scripts/GeneratePreferences.rb
++++ b/Source/WTF/Scripts/GeneratePreferences.rb
+@@ -262,7 +262,8 @@ class Preferences
+       initializeParsedPreferences(load(file))
+     end
+ 
+-    @preferences.sort_by! { |p| p.humanReadableName.empty? ? p.name : p.humanReadableName }
++    # The name too: between two equals Ruby's sort leaves the order to the machine.
++    @preferences.sort_by! { |p| [p.humanReadableName.empty? ? p.name : p.humanReadableName, p.name] }
+     @exposedPreferences = @preferences.select { |p| p.exposed }
+     @exposedFeatures = @exposedPreferences.select { |p| p.type == "bool" }
+     @sharedPreferencesForWebProcess = @exposedPreferences.select { |p| p.sharedPreferenceForWebProcess }
+@@ -271,7 +272,7 @@ class Preferences
+     @preferencesBoundToSetting = @preferences.select { |p| !p.webcoreBinding }
+     @preferencesBoundToDeprecatedGlobalSettings = @preferences.select { |p| p.webcoreBinding == "DeprecatedGlobalSettings" }
+ 
+-    @jscOptions = @preferences.select { |p| p.jscOptionName }.sort_by { |p| p.jscOptionName }
++    @jscOptions = @preferences.select { |p| p.jscOptionName }.sort_by { |p| [p.jscOptionName, p.name] }
+ 
+     @warning = "THIS FILE WAS AUTOMATICALLY GENERATED, DO NOT EDIT."
+   end
 diff --git a/Source/WTF/wtf/AvailableMemory.cpp b/Source/WTF/wtf/AvailableMemory.cpp
 index 95ea4ab0..0dcc48b2 100644
 --- a/Source/WTF/wtf/AvailableMemory.cpp
@@ -987,6 +1024,122 @@ index 3d2bf0ab..818c4e31 100644
  
 -list(APPEND PAL_LIBRARIES GLib::GLib)
 +list(APPEND PAL_LIBRARIES GLib::GLib LibGcrypt::LibGcrypt Tasn1::Tasn1)
+diff --git a/Source/WebCore/bindings/scripts/generate-bindings-all.pl b/Source/WebCore/bindings/scripts/generate-bindings-all.pl
+index e93f62a2..18d0cba8 100755
+--- a/Source/WebCore/bindings/scripts/generate-bindings-all.pl
++++ b/Source/WebCore/bindings/scripts/generate-bindings-all.pl
+@@ -55,8 +55,13 @@ my $idlAttributesFile;
+ my $showProgress;
+ my @exclude;
+ my $ignoreStandaloneConstructorAttributes;
++# PeOS has no fork: each batch is this script started again, with the batch's
++# files in a file (spawnGenerateBindingsIfNeeded).
++my $batchFile;
++my @originalArguments = @ARGV;
+ 
+-GetOptions('outputDir=s' => \$outputDirectory,
++GetOptions('batchFile=s' => \$batchFile,
++           'outputDir=s' => \$outputDirectory,
+            'idlFilesList=s' => \$idlFilesList,
+            'ppIDLFilesList=s' => \$ppIDLFilesList,
+            'idlFileNamesList=s' => \$idlFileNamesList,
+@@ -72,7 +77,7 @@ GetOptions('outputDir=s' => \$outputDirectory,
+            'showProgress' => \$showProgress,
+            'ignoreStandaloneConstructorAttributes' => \$ignoreStandaloneConstructorAttributes);
+ 
+-if (!defined $numOfJobs) {
++if (!defined $numOfJobs && !defined $batchFile) {
+     $numOfJobs = `sysctl -n hw.activecpu 2>/dev/null` || `nproc 2>/dev/null` || 4;
+     chomp $numOfJobs;
+ }
+@@ -100,7 +105,7 @@ if ($ppIDLFilesList) {
+ my %oldSupplements;
+ my %newSupplements;
+ if ($supplementalDependencyFile) {
+-    if ($ppIDLFilesList) {
++    if ($ppIDLFilesList && !defined $batchFile) {
+         my @output = ($supplementalDependencyFile, @ppExtraOutput);
+         my @deps = ($ppIDLFilesList, @ppIDLFiles, @generatorDependency);
+         if (needsUpdate(\@output, \@deps)) {
+@@ -121,7 +126,7 @@ if ($supplementalDependencyFile) {
+ my %directoryCache;
+ buildDirectoryCache();
+ 
+-my @idlFilesToUpdate = grep &{sub {
++my @idlFilesToUpdate = defined $batchFile ? () : grep &{sub {
+     my $absPath = Cwd::abs_path($_) || $_;
+     my $oldSupplement = $oldSupplements{$absPath};
+     if (defined($oldSupplement)
+@@ -182,6 +187,14 @@ for my $f (@idlFilesToUpdate) {
+     push @resolvedIdlFilesToUpdate, Cwd::realpath($f);
+ }
+ 
++if (defined $batchFile) {
++    open(my $batch, '<', $batchFile) or die "Cannot open $batchFile";
++    chomp(my @files = <$batch>);
++    close($batch);
++    generateBindings(@files);
++    exit 0;
++}
++
+ my $abort = 0;
+ my $totalCount = @resolvedIdlFilesToUpdate;
+ my $currentCount = 0;
+@@ -193,6 +206,7 @@ while (waitpid(-1, 0) != -1) {
+     }
+     spawnGenerateBindingsIfNeeded();
+ }
++unlink(glob("$outputDirectory/.bindings-batch-*")) if $^O eq 'peos';
+ exit $abort;
+ 
+ sub needsUpdate
+@@ -233,22 +247,37 @@ sub spawnGenerateBindingsIfNeeded
+         my $basename = basename($_);
+         printProgress("[$currentCount/$totalCount] $basename");
+     }
++    if ($^O eq 'peos') {
++        my $list = "$outputDirectory/.bindings-batch-$currentCount";
++        open(my $batch, '>', $list) or die "Cannot open $list";
++        print $batch "$_\n" for @files;
++        close($batch) or die;
++        # (1: started and not waited for, its pid back)
++        my $child = system(1, $perl, File::Spec->catfile($scriptDir, 'generate-bindings-all.pl'), @originalArguments, '--batchFile', $list);
++        $abort = 1 unless $child > 0;
++        return;
++    }
+     my $pid = fork();
+     if ($pid == 0) {
+-        my $suppressVerboseOutput = 1;
+-        my $writeDependencies = 1;
+-        my $verbose = 0;
+-        for my $targetIdlFile (@files) {
+-            my $targetParser = IDLParser->new($suppressVerboseOutput);
+-            my $targetDocument = $targetParser->Parse($targetIdlFile, $defines, $idlAttributes);
+-            my $codeGen = CodeGenerator->new($generator, $outputDirectory, $outputDirectory, $writeDependencies, $verbose, $targetIdlFile, $idlAttributes, \%supplementalDependencies, $idlFileNamesList, $ignoreStandaloneConstructorAttributes);
+-            $codeGen->ProcessDocument($targetDocument, $defines);
+-        }
++        generateBindings(@files);
+         exit 0;
+     }
+     $abort = 1 unless defined $pid;
+ }
+ 
++sub generateBindings
++{
++    my $suppressVerboseOutput = 1;
++    my $writeDependencies = 1;
++    my $verbose = 0;
++    for my $targetIdlFile (@_) {
++        my $targetParser = IDLParser->new($suppressVerboseOutput);
++        my $targetDocument = $targetParser->Parse($targetIdlFile, $defines, $idlAttributes);
++        my $codeGen = CodeGenerator->new($generator, $outputDirectory, $outputDirectory, $writeDependencies, $verbose, $targetIdlFile, $idlAttributes, \%supplementalDependencies, $idlFileNamesList, $ignoreStandaloneConstructorAttributes);
++        $codeGen->ProcessDocument($targetDocument, $defines);
++    }
++}
++
+ sub buildDirectoryCache
+ {
+     open my $fh, "<", $idlFileNamesList or die "cannot open $idlFileNamesList for reading";
 diff --git a/Source/WebCore/dom/Document.cpp b/Source/WebCore/dom/Document.cpp
 index c27d8d47..e8712080 100644
 --- a/Source/WebCore/dom/Document.cpp

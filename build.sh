@@ -1,6 +1,7 @@
 #!/bin/sh
 # WebKit (WPE) for PeOS: Pegasus's new engine (docs/webkit-port-plan.md).
-# On Linux (WSL too) and on macOS. The release tarball, checked, unpacked
+# On Linux (WSL too), on macOS and inside PeOS (make test-native-webkit:
+# there the tree comes patched). The release tarball, checked, unpacked
 # (546 MB, never in git: $PEOS_WEBKIT_DIR, by default ~/.cache/peos-webkit,
 # on a Mac PeOS's build/webkit-work), PeOS's changes as patches (userland/ports/webkit/patches/), built with CMake and Ninja and
 # the PeOS toolchain against Atlas's packages (tools/atlas/build_package.sh:
@@ -48,6 +49,12 @@ esac
 OUT="$ROOT/build/webkit"
 TC="$ROOT/build/toolchain/peos/bin"
 SYSROOT="$ROOT/build/peos-sysroot"
+# inside PeOS: its own GCC, which has the same names and its own sysroot
+if [ "$(uname -s)" = PeOS ] && [ ! -x "$TC/x86_64-peos-gcc" ]; then
+    TC="$(command -v x86_64-peos-gcc || echo /none/gcc)"
+    TC="${TC%/*}"
+    SYSROOT="${TC%/bin}/sysroot"
+fi
 # A JavaScriptCore unified source takes up to 2 GB to compile: one job
 # per 2 GB of RAM, or the machine runs out of memory (WSL hung at 20 jobs).
 mem_jobs=$(( $(host_mem_kb) / 2097152 ))
@@ -60,6 +67,12 @@ NAME=wpewebkit-$VER
 SHA256=f9b8bad19d2873a5a433b2d69877319ad1d910cb10fce7d35e2ae8ac42f6f77c
 URL=https://wpewebkit.org/releases/$NAME.tar.xz
 SRC="$WK/src/$NAME"
+
+# The same WebKit wherever it is built (make test-native-webkit compares):
+# the build's date (__DATE__) is made from the version and the patches, and
+# Perl's hashes have one order.
+SOURCE_DATE_EPOCH=$(( 0x$( (echo "$VER"; cat "$PORT"/patches/*.patch) | sha256_of | cut -c1-7) ))
+export SOURCE_DATE_EPOCH PERL_HASH_SEED=0 PYTHONHASHSEED=0 LC_ALL=C
 
 git_src() { git -C "$SRC" -c core.autocrlf=false -c core.safecrlf=false -c user.name=peos -c user.email=peos@localhost "$@"; }
 
@@ -142,18 +155,44 @@ put() {
 toolchain() {
     host_tools_missing ninja pkg-config cmake python3 perl ruby gperf glib-compile-resources || exit 1
     mkdir -p "$WK/logs"
+    local d t
     # The toolchain, the sysroot and Atlas's packages copied into a Linux
     # folder (rsync: what changed): under WSL every file read from /mnt/e
     # is slow, and a compile of WebKit reads hundreds; pkg-config over
     # staged_pkgconfig.sh even remade build/packages/staged-root at each
     # call. Configuring WebKit went from hours to minutes.
-    local m="$WK/mirror"
+    # Inside PeOS the toolchain and the sysroot stay where they are.
+    local m="$WK/mirror" p
     mkdir -p "$m"
-    rsync -a --delete "$ROOT/build/toolchain/peos/" "$m/toolchain/"
-    rsync -a --delete "$ROOT/build/peos-sysroot/" "$m/sysroot/"
     sh "$ROOT/tools/atlas/staged_pkgconfig.sh" --version >/dev/null   # joins build/packages/staged-root
-    rsync -aL --delete --exclude '/packages/*/*/bin' --exclude '/packages/*/*/libexec' \
-        "$ROOT/build/packages/staged-root/" "$m/packages/"
+    if [ "$(uname -s)" = PeOS ]; then
+        if [ ! -d "$m/packages" ]; then
+            for p in "$ROOT"/build/packages/staged-root/packages/*/*; do
+                d="$m/packages/packages/${p#"$ROOT"/build/packages/staged-root/packages/}"
+                mkdir -p "$d"
+                for t in include lib share; do [ ! -d "$p/$t" ] || cp -Rp "$p/$t" "$d/"; done
+            done
+        fi
+    else
+        rsync -a --delete "$ROOT/build/toolchain/peos/" "$m/toolchain/"
+        # Of the sysroot only what is PeOS's own, as in the GCC inside PeOS
+        # (tools/peos-toolchain/build-native.sh, tree): other ports leave
+        # their libraries there, and WebKit was linked with an old OpenSSL and
+        # FreeType instead of Atlas's (2026-12-24). By content: a header
+        # with a new date would build everything again.
+        rm -rf "$WK/sysroot.new" && mkdir -p "$WK/sysroot.new/usr/lib"
+        bash "$ROOT/tools/sysroot_headers.sh" install "$WK/sysroot.new" > /dev/null
+        for t in crt0.o libpeos.a libpeos-compat.a libm.a libpthread.a librt.a libdl.a libz.a; do
+            cp "$ROOT/build/peos-sysroot/usr/lib/$t" "$WK/sysroot.new/usr/lib/"
+        done
+        cp "$ROOT/build/peos-sysroot/usr/include/zlib.h" "$ROOT/build/peos-sysroot/usr/include/zconf.h" "$WK/sysroot.new/usr/include/"
+        rsync -rl --checksum --delete "$WK/sysroot.new/" "$m/sysroot/"
+        rm -rf "$WK/sysroot.new"
+        rsync -aL --delete --exclude '/packages/*/*/bin' --exclude '/packages/*/*/libexec' \
+            "$ROOT/build/packages/staged-root/" "$m/packages/"
+        TC="$m/toolchain/bin"
+        SYSROOT="$m/sysroot"
+    fi
     # Headers WebKit includes from targets that do not link their library
     # (on Linux they are all in /usr/include): Khronos's EGL headers, which
     # come with the mesa package, and libepoxy's include; Fontconfig's, which Skia's public headers include in
@@ -164,18 +203,20 @@ toolchain() {
     fc="$(ls -d "$m"/packages/packages/fontconfig/*/include | head -1)"
     ei="$(ls -d "$m"/packages/packages/libepoxy/*/include | head -1)"
     cp -Rp "$mi/EGL" "$mi/KHR" "$fc/fontconfig" "$ei/"   # -p: their times, or ninja rebuilds what includes them
-    TC="$m/toolchain/bin"
-    SYSROOT="$m/sysroot"
-    local t
+    # (no folder of this machine in the program: __FILE__ of the checks)
+    local maps="-ffile-prefix-map=$WK=/webkit -ffile-prefix-map=$ROOT=/peos"
+    maps="$maps -ffile-prefix-map=${TC%/bin}=/webkit/mirror/toolchain -ffile-prefix-map=$SYSROOT=/webkit/mirror/sysroot"
+    # (libstdc++'s headers: x86_64-peos/include in the cross toolchain, include in PeOS's GCC)
+    maps="$maps -ffile-prefix-map=${TC%/bin}/x86_64-peos/include/c++=/webkit/mirror/c++ -ffile-prefix-map=${TC%/bin}/include/c++=/webkit/mirror/c++"
     for t in gcc g++; do
         put "$WK/peos-$t" <<EOF
 #!/bin/sh
 for a; do shift; [ "\$a" = -pthread ] || set -- "\$@" "\$a"; done
-exec "$TC/x86_64-peos-$t" --sysroot="$SYSROOT" "\$@"
+exec "$TC/x86_64-peos-$t" --sysroot="$SYSROOT" "\$@" $maps
 EOF
         chmod +x "$WK/peos-$t"
     done
-    local libdir="" st d
+    local libdir="" st
     for st in "$m"/packages/packages/*/*; do
         for d in lib/pkgconfig share/pkgconfig lib/gstreamer-1.0/pkgconfig; do
             [ -d "$st/$d" ] && libdir="$libdir${libdir:+:}$st/$d"
@@ -186,6 +227,9 @@ EOF
 PKG_CONFIG_SYSROOT_DIR="$m/packages" PKG_CONFIG_LIBDIR="$libdir" PKG_CONFIG_PATH= exec pkg-config --static "\$@"
 EOF
     chmod +x "$WK/pkg-config"
+    # WebKit's Perl generators run a preprocessor, /usr/bin/gcc when nobody
+    # says which: PeOS's compiler, the same on every machine (and PeOS has no /usr/bin)
+    export CC="$WK/peos-gcc"
     local roots=""
     for st in "$m"/packages/packages/*/*; do roots="$roots \"$st\""; done
     put "$WK/toolchain.cmake" <<EOF
@@ -243,7 +287,7 @@ host_tools() {
     mkdir -p "$WK/hosttools"
     local u="$SRC/Source/ThirdParty/unifdef"
     if [ ! -x "$WK/hosttools/unifdef" ] || [ "$u/unifdef.c" -nt "$WK/hosttools/unifdef" ]; then
-        cc -O2 -I"$u" -o "$WK/hosttools/unifdef" "$u/unifdef.c"
+        "$(command -v cc || echo gcc)" -O2 -std=gnu17 -I"$u" -o "$WK/hosttools/unifdef" "$u/unifdef.c"
     fi
     PATH="$WK/hosttools:$PATH"
 }
@@ -306,7 +350,14 @@ webkit() {
         echo "$*" > "$b/.peos-args"
     fi
     # -k 0: on past the errors, all of them seen in one turn
-    cmake --build "$b" -j "$JOBS" ${WEBKIT_TARGETS:+--target $WEBKIT_TARGETS} -- -k "${NINJA_KEEP_GOING:-0}"
+    # Some of WebCore's unified sources take over 3 GB each: where several
+    # together do not fit (PeOS has no swap), those that failed are built
+    # again, fewer at once. A real error fails again.
+    cmake --build "$b" -j "$JOBS" ${WEBKIT_TARGETS:+--target $WEBKIT_TARGETS} -- -k "${NINJA_KEEP_GOING:-0}" && return 0
+    [ "$JOBS" -gt 1 ] || return 1
+    local few=$(( (JOBS + 2) / 3 ))
+    echo "webkit: what failed again, $few at once"
+    cmake --build "$b" -j "$few" ${WEBKIT_TARGETS:+--target $WEBKIT_TARGETS} -- -k "${NINJA_KEEP_GOING:-0}"
 }
 
 # replace <text> <from> <to>: every <from> in <text>
