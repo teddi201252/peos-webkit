@@ -423,6 +423,15 @@ webview() {
     (cd "$b" && eval "$cmd")
     "$TC/x86_64-peos-strip" -o "$OUT/webkit" "$b/bin/webkit"
     echo "webkit: build/webkit/webkit ($(du -h "$OUT/webkit" | cut -f1)): webview, WPEWebProcess, WPENetworkProcess"
+    licenses
+}
+
+# The licences of all that is linked in, for the images: from the link
+# itself (licenses.py stops at a library whose licence it does not find).
+licenses() {
+    mkdir -p "$OUT"
+    (cd "$WK/build-wpe" && ninja -t commands bin/WPEWebProcess | tail -1) > "$WK/logs/link-command.txt"
+    python3 "$PORT/licenses.py" "$SRC" "$ROOT" "$OUT/licenses" < "$WK/logs/link-command.txt"
 }
 
 # JavaScriptCore's own tests (JSTests: not in the WPE tarball), from
@@ -446,5 +455,6 @@ case "${1:-jsc}" in
     webkit) webkit ;;
     wpecheck) wpecheck ;;
     webview) webview ;;
-    *) echo "usage: $0 fetch|packages|patch|save|jsc|jstests|webkit|wpecheck|webview"; exit 1 ;;
+    licenses) licenses ;;
+    *) echo "usage: $0 fetch|packages|patch|save|jsc|jstests|webkit|wpecheck|webview|licenses"; exit 1 ;;
 esac
