@@ -110,7 +110,7 @@ packages() {
 libffi pcre2 zlib icu
 openssl nghttp2 libpsl sqlite
 libjpeg-turbo libwebp expat freetype
-libgpg-error libtasn1 xkbcommon opus
+libgpg-error libtasn1 xkbcommon opus mpg123
 libvpx libxml2 libpng glib
 mesa harfbuzz fontconfig libgcrypt
 libxslt libsrtp glib-networking libsoup
@@ -266,7 +266,7 @@ icu_data() {
 # registers, each a static library with its .pc (lib/gstreamer-1.0).
 PEOS_GST_PLUGINS="coreelements typefindfunctions app playback audioconvert audioresample audiomixer audiorate
     videoconvertscale videorate volume gio opus matroska isomp4 vpx audioparsers wavparse id3demux interleave rtp
-    rtpmanager autodetect videoparsersbad audiofx subenc opusparse
+    rtpmanager autodetect videoparsersbad audiofx subenc opusparse mpg123
     audiotestsrc videotestsrc dtmf alaw mulaw inter webrtc dtls srtp sctp nice"
 gst_libs() {
     local p pcs=""

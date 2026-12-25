@@ -1031,6 +1031,957 @@ index 0a99994f..ff3eab72 100644
      bool shouldCloseStream = !m_loader;
  
      CheckedRef consumer = body().consumer();
+diff --git a/Source/WebCore/Modules/mediastream/gstreamer/GStreamerMediaEndpoint.cpp b/Source/WebCore/Modules/mediastream/gstreamer/GStreamerMediaEndpoint.cpp
+index f9dd520c..6bbef576 100644
+--- a/Source/WebCore/Modules/mediastream/gstreamer/GStreamerMediaEndpoint.cpp
++++ b/Source/WebCore/Modules/mediastream/gstreamer/GStreamerMediaEndpoint.cpp
+@@ -369,9 +369,10 @@ void GStreamerMediaEndpoint::teardownPipeline()
+         g_signal_handlers_disconnect_by_data(m_webrtcBin.get(), this);
+     disconnectSimpleBusMessageCallback(m_pipeline.get());
+ 
++    // Stopped first: what follows takes the streams apart, and no buffer may be on its way there.
++    gst_element_set_state(m_pipeline.get(), GST_STATE_NULL);
+     if (auto peerConnectionBackend = this->peerConnectionBackend())
+         peerConnectionBackend->tearDown();
+-    gst_element_set_state(m_pipeline.get(), GST_STATE_NULL);
+ 
+     m_trackProcessors.clear();
+     m_incomingDataChannels.clear();
+@@ -734,6 +735,9 @@ void GStreamerMediaEndpoint::linkOutgoingSources(GstSDPMessage* sdpMessage)
+                 auto sinkPad = requestPad(rtpCaps, source->mediaStreamID());
+                 source->setSinkPad(WTF::move(sinkPad));
+             }
++            // Before its first packet, which would go without it: webrtcbin tells it later.
++            if (auto mid = CStringView::unsafeFromUTF8(gst_sdp_media_get_attribute_val(media, "mid")))
++                source->setMid(String(mid.span()));
+ 
+             auto& sinkPad = source->pad();
+             if (gst_pad_is_linked(sinkPad.get())) [[unlikely]] {
+@@ -1228,7 +1232,11 @@ GRefPtr<GstPad> GStreamerMediaEndpoint::requestPad(const GRefPtr<GstCaps>& allow
+ {
+     GST_DEBUG_OBJECT(m_pipeline.get(), "Requesting sink pad for %" GST_PTR_FORMAT " and mediaStreamID %s", allowedCaps.get(), mediaStreamID.ascii().data());
+     GRefPtr caps = adoptGRef(gst_caps_copy(allowedCaps.get()));
+-    int availablePayloadType = pickAvailablePayloadType();
++    Vector<int> takenPayloadTypes;
++    for (unsigned index = 0; index < gst_caps_get_size(caps.get()); index++) {
++        if (auto payloadType = gstStructureGet<int>(gst_caps_get_structure(caps.get(), index), "payload"_s))
++            takenPayloadTypes.append(*payloadType);
++    }
+     unsigned i = 0;
+     while (i < gst_caps_get_size(caps.get())) {
+         auto* structure = gst_caps_get_structure(caps.get(), i);
+@@ -1240,10 +1248,8 @@ GRefPtr<GstPad> GStreamerMediaEndpoint::requestPad(const GRefPtr<GstCaps>& allow
+         if (auto encodingName = gstStructureGetString(structure, "encoding-name"_s))
+             payloadType = payloadTypeForEncodingName(encodingName.span());
+ 
+-        if (!payloadType) {
+-            if (availablePayloadType < 128)
+-                payloadType = availablePayloadType++;
+-        }
++        if (!payloadType)
++            payloadType = payloadTypeForCodec(structure, takenPayloadTypes);
+         if (!payloadType) {
+             GST_WARNING_OBJECT(m_pipeline.get(), "Payload type will not fit in SDP offer. Removing codec from preferences: %" GST_PTR_FORMAT, structure);
+             gst_caps_remove_structure(caps.get(), i);
+@@ -1697,37 +1703,85 @@ void GStreamerMediaEndpoint::removeRemoteStream(GstPad*)
+     notImplemented();
+ }
+ 
+-struct PayloadTypeHolder {
+-    int payloadType { 95 };
+-};
+-WEBKIT_DEFINE_ASYNC_DATA_STRUCT(PayloadTypeHolder);
+-
+-int GStreamerMediaEndpoint::pickAvailablePayloadType()
++// The payload type of a codec in a new m-line: the one it has in the others (they are
++// bundled, and a peer may take a second number of the same codec for another one), else one
++// that no m-line uses. `taken`: those of the m-line being made.
++std::optional<int> GStreamerMediaEndpoint::payloadTypeForCodec(const GstStructure* codec, Vector<int>& taken)
+ {
+-    auto holder = createPayloadTypeHolder();
+-    GST_DEBUG_OBJECT(m_pipeline.get(), "Looking for unused payload type in transceivers");
++    Vector<GRefPtr<GstCaps>> known;
+     forEachTransceiver(m_webrtcBin, [&](auto&& transceiver) -> bool {
+         GRefPtr<GstCaps> codecPreferences;
+         g_object_get(transceiver.get(), "codec-preferences", &codecPreferences.outPtr(), nullptr);
+-        if (!codecPreferences)
+-            return false;
++        if (codecPreferences)
++            known.append(WTF::move(codecPreferences));
++        return false;
++    });
+ 
+-        gst_caps_foreach(codecPreferences.get(), reinterpret_cast<GstCapsForeachFunc>(+[](GstCapsFeatures*, GstStructure* structure, gpointer data) -> gboolean {
+-            auto payloadType = gstStructureGet<int>(structure, "payload"_s);
+-            if (!payloadType)
+-                return TRUE;
++    auto findKnown = [&](NOESCAPE const auto& matches) -> std::optional<int> {
++        for (auto& caps : known) {
++            for (unsigned i = 0; i < gst_caps_get_size(caps.get()); i++) {
++                auto* structure = gst_caps_get_structure(caps.get(), i);
++                auto payloadType = gstStructureGet<int>(structure, "payload"_s);
++                if (payloadType && matches(structure, *payloadType))
++                    return payloadType;
++            }
++        }
++        return { };
++    };
+ 
+-            auto* holder = reinterpret_cast<PayloadTypeHolder*>(data);
+-            holder->payloadType = std::max(holder->payloadType, *payloadType);
+-            return TRUE;
+-        }), holder);
+-        return false;
++    auto payloadType = findKnown([&](auto* structure, int value) {
++        return !taken.contains(value) && isSameRtpCodec(structure, codec);
+     });
+ 
+-    int payloadType = holder->payloadType;
+-    destroyPayloadTypeHolder(holder);
+-    payloadType++;
+-    GST_DEBUG_OBJECT(m_pipeline.get(), "Next available payload type is %d", payloadType);
++    if (!payloadType && m_codecPayloadTypes) {
++        for (unsigned i = 0; i < gst_caps_get_size(m_codecPayloadTypes.get()) && !payloadType; i++) {
++            auto* structure = gst_caps_get_structure(m_codecPayloadTypes.get(), i);
++            auto value = gstStructureGet<int>(structure, "payload"_s);
++            if (!value || taken.contains(*value) || !isSameRtpCodec(structure, codec))
++                continue;
++            // The peer may have given it to something else since.
++            if (!findKnown([&](auto*, int other) { return other == *value; }))
++                payloadType = value;
++        }
++    }
++
++    if (!payloadType) {
++        // The descriptions have some that no transceiver tells: the retransmissions' (RTX).
++        Vector<int> described;
++        for (auto property : { "current-local-description"_s, "pending-local-description"_s, "current-remote-description"_s, "pending-remote-description"_s }) {
++            GUniqueOutPtr<GstWebRTCSessionDescription> description;
++            g_object_get(m_webrtcBin.get(), property.characters(), &description.outPtr(), nullptr);
++            if (!description)
++                continue;
++            for (unsigned i = 0; i < gst_sdp_message_medias_len(description->sdp); i++) {
++                const auto* media = gst_sdp_message_get_media(description->sdp, i);
++                for (unsigned j = 0; j < gst_sdp_media_formats_len(media); j++) {
++                    if (auto value = parseInteger<int>(unsafeSpan(gst_sdp_media_get_format(media, j))))
++                        described.append(*value);
++                }
++            }
++        }
++        payloadType = firstFreePayloadType([&](int value) {
++            if (taken.contains(value) || described.contains(value))
++                return true;
++            for (unsigned i = 0; m_codecPayloadTypes && i < gst_caps_get_size(m_codecPayloadTypes.get()); i++) {
++                if (gstStructureGet<int>(gst_caps_get_structure(m_codecPayloadTypes.get(), i), "payload"_s) == value)
++                    return true;
++            }
++            return !!findKnown([&](auto*, int other) { return other == value; });
++        });
++        if (!payloadType)
++            return { };
++
++        if (!m_codecPayloadTypes)
++            m_codecPayloadTypes = adoptGRef(gst_caps_new_empty());
++        auto* structure = gst_structure_copy(codec);
++        gst_structure_set(structure, "payload", G_TYPE_INT, *payloadType, nullptr);
++        gst_caps_append_structure(m_codecPayloadTypes.get(), structure);
++    }
++
++    GST_DEBUG_OBJECT(m_pipeline.get(), "Payload type %d for %" GST_PTR_FORMAT, *payloadType, codec);
++    taken.append(*payloadType);
+     return payloadType;
+ }
+ 
+@@ -1826,12 +1880,14 @@ ExceptionOr<GStreamerMediaEndpoint::Backends> GStreamerMediaEndpoint::createTran
+         source->setRtpHeaderExtensionMapping(rtpHeaderExtensionMapping);
+     }, [](std::nullptr_t&) { });
+ 
+-    int payloadType = pickAvailablePayloadType();
++    Vector<int> takenPayloadTypes;
+     auto msid = msidBuilder.toString();
+     bool msidSet = false;
+-    auto caps = capsFromRtpCapabilities(m_rtpHeaderExtensions, { .codecs = codecs, .headerExtensions = rtpExtensions }, [&payloadType, &msid, &msidSet](GstStructure* structure) {
+-        if (!gst_structure_has_field(structure, "payload"))
+-            gst_structure_set(structure, "payload", G_TYPE_INT, payloadType++, nullptr);
++    auto caps = capsFromRtpCapabilities(m_rtpHeaderExtensions, { .codecs = codecs, .headerExtensions = rtpExtensions }, [this, &takenPayloadTypes, &msid, &msidSet](GstStructure* structure) {
++        if (!gst_structure_has_field(structure, "payload")) {
++            if (auto payloadType = payloadTypeForCodec(structure, takenPayloadTypes))
++                gst_structure_set(structure, "payload", G_TYPE_INT, *payloadType, nullptr);
++        }
+         if (msidSet)
+             return;
+         if (msid.isEmpty())
+@@ -2013,6 +2069,51 @@ GStreamerRtpSenderBackend::Source GStreamerMediaEndpoint::createSourceForTrack(M
+     return RealtimeOutgoingVideoSourceGStreamer::create(m_ssrcGenerator, track.mediaStreamId(), track);
+ }
+ 
++// The source of a track given to a sender that had none (replaceTrack). It is linked with the
++// next local description, as those of addTrack; at once if the sender's m-line sends already.
++GStreamerRtpSenderBackend::Source GStreamerMediaEndpoint::addSourceForSender(GStreamerRtpSenderBackend& sender, MediaStreamTrack& track, GUniquePtr<GstStructure>&& parameters)
++{
++    auto transceiverBackend = transceiverBackendFromSender(sender);
++    if (!transceiverBackend)
++        return nullptr;
++
++    GST_DEBUG_OBJECT(m_pipeline.get(), "Adding an outgoing source for track %s, given to a sender without one", track.id().utf8().data());
++    auto source = createSourceForTrack(track);
++    RefPtr<RealtimeOutgoingMediaSourceGStreamer> mediaSource;
++    switchOn(source, [&](Ref<RealtimeOutgoingAudioSourceGStreamer>& source) {
++        mediaSource = source.ptr();
++    }, [&](Ref<RealtimeOutgoingVideoSourceGStreamer>& source) {
++        mediaSource = source.ptr();
++    }, [](std::nullptr_t&) { });
++    if (!mediaSource)
++        return nullptr;
++    if (mediaSource->mediaStreamID().isEmpty())
++        mediaSource->setMediaStreamID("-"_s);
++    mediaSource->setRtpHeaderExtensionMapping(RTPHeaderExtensionMapping { m_rtpHeaderExtensions });
++    configureSource(*mediaSource, WTF::move(parameters));
++
++    // The track's name in the m-line: its source is found again by it.
++    auto* transceiver = transceiverBackend->rtcTransceiver();
++    GRefPtr<GstCaps> caps;
++    GstWebRTCRTPTransceiverDirection currentDirection;
++    g_object_get(transceiver, "codec-preferences", &caps.outPtr(), "current-direction", &currentDirection, nullptr);
++    if (caps && !gst_caps_is_empty(caps.get()) && !gst_caps_is_any(caps.get())) {
++        GRefPtr newCaps = adoptGRef(gst_caps_copy(caps.get()));
++        auto msid = makeString(mediaSource->mediaStreamID(), ' ', track.id());
++        gst_structure_set(gst_caps_get_structure(newCaps.get(), 0), "a-msid", G_TYPE_STRING, msid.utf8().data(), nullptr);
++        g_object_set(transceiver, "codec-preferences", newCaps.get(), nullptr);
++    }
++
++    m_unlinkedOutgoingSources.append(mediaSource);
++    if (currentDirection == GST_WEBRTC_RTP_TRANSCEIVER_DIRECTION_SENDRECV || currentDirection == GST_WEBRTC_RTP_TRANSCEIVER_DIRECTION_SENDONLY) {
++        GUniqueOutPtr<GstWebRTCSessionDescription> description;
++        g_object_get(m_webrtcBin.get(), "current-local-description", &description.outPtr(), nullptr);
++        if (description)
++            linkOutgoingSources(description->sdp);
++    }
++    return source;
++}
++
+ ExceptionOr<GStreamerMediaEndpoint::Backends> GStreamerMediaEndpoint::addTransceiver(MediaStreamTrack& track, const RTCRtpTransceiverInit& init, PeerConnectionBackend::IgnoreNegotiationNeededFlag ignoreNegotiationNeededFlag)
+ {
+     auto direction = convertEnumerationToString(init.direction);
+diff --git a/Source/WebCore/Modules/mediastream/gstreamer/GStreamerMediaEndpoint.h b/Source/WebCore/Modules/mediastream/gstreamer/GStreamerMediaEndpoint.h
+index fd4bed8b..ad091a41 100644
+--- a/Source/WebCore/Modules/mediastream/gstreamer/GStreamerMediaEndpoint.h
++++ b/Source/WebCore/Modules/mediastream/gstreamer/GStreamerMediaEndpoint.h
+@@ -127,6 +127,7 @@ public:
+     void onNegotiationNeeded();
+ 
+     void trackWasReplaced(const String& previousId, const String& newId);
++    GStreamerRtpSenderBackend::Source addSourceForSender(GStreamerRtpSenderBackend&, MediaStreamTrack&, GUniquePtr<GstStructure>&& parameters);
+ 
+ protected:
+ #if !RELEASE_LOG_DISABLED
+@@ -164,7 +165,9 @@ private:
+     void connectPad(GstPad*);
+     void removeRemoteStream(GstPad*);
+ 
+-    int pickAvailablePayloadType();
++    std::optional<int> payloadTypeForCodec(const GstStructure*, Vector<int>& taken);
++    // The payload types given to our codecs: the same codec keeps its own in every m-line.
++    GRefPtr<GstCaps> m_codecPayloadTypes;
+ 
+     ExceptionOr<Backends> createTransceiverBackends(const String& kind, const RTCRtpTransceiverInit&, GStreamerRtpSenderBackend::Source&&, PeerConnectionBackend::IgnoreNegotiationNeededFlag);
+ 
+diff --git a/Source/WebCore/Modules/mediastream/gstreamer/GStreamerPeerConnectionBackend.cpp b/Source/WebCore/Modules/mediastream/gstreamer/GStreamerPeerConnectionBackend.cpp
+index 0f678f79..72862224 100644
+--- a/Source/WebCore/Modules/mediastream/gstreamer/GStreamerPeerConnectionBackend.cpp
++++ b/Source/WebCore/Modules/mediastream/gstreamer/GStreamerPeerConnectionBackend.cpp
+@@ -494,6 +494,21 @@ void GStreamerPeerConnectionBackend::trackWasReplaced(const String& previousId,
+     m_endpoint->trackWasReplaced(previousId, newId);
+ }
+ 
++GStreamerRtpSenderBackend::Source GStreamerPeerConnectionBackend::addSourceForSender(GStreamerRtpSenderBackend& sender, MediaStreamTrack& track, GUniquePtr<GstStructure>&& parameters)
++{
++    return m_endpoint->addSourceForSender(sender, track, WTF::move(parameters));
++}
++
++bool GStreamerPeerConnectionBackend::isVideoSender(GStreamerRtpSenderBackend& sender)
++{
++    auto transceiver = m_endpoint->transceiverBackendFromSender(sender);
++    if (!transceiver)
++        return false;
++    GstWebRTCKind kind = GST_WEBRTC_KIND_UNKNOWN;
++    g_object_get(transceiver->rtcTransceiver(), "kind", &kind, nullptr);
++    return kind == GST_WEBRTC_KIND_VIDEO;
++}
++
+ void GStreamerPeerConnectionBackend::tearDown()
+ {
+     for (auto& transceiver : connection().currentTransceivers()) {
+diff --git a/Source/WebCore/Modules/mediastream/gstreamer/GStreamerPeerConnectionBackend.h b/Source/WebCore/Modules/mediastream/gstreamer/GStreamerPeerConnectionBackend.h
+index d8ceab40..a7da477b 100644
+--- a/Source/WebCore/Modules/mediastream/gstreamer/GStreamerPeerConnectionBackend.h
++++ b/Source/WebCore/Modules/mediastream/gstreamer/GStreamerPeerConnectionBackend.h
+@@ -118,6 +118,8 @@ private:
+     bool isReconfiguring() const { return m_isReconfiguring; }
+ 
+     void trackWasReplaced(const String& previousId, const String& newId);
++    GStreamerRtpSenderBackend::Source addSourceForSender(GStreamerRtpSenderBackend&, MediaStreamTrack&, GUniquePtr<GstStructure>&& parameters);
++    bool isVideoSender(GStreamerRtpSenderBackend&);
+ 
+     void tearDown();
+ 
+diff --git a/Source/WebCore/Modules/mediastream/gstreamer/GStreamerRtpReceiverBackend.cpp b/Source/WebCore/Modules/mediastream/gstreamer/GStreamerRtpReceiverBackend.cpp
+index bd263d90..645c51a3 100644
+--- a/Source/WebCore/Modules/mediastream/gstreamer/GStreamerRtpReceiverBackend.cpp
++++ b/Source/WebCore/Modules/mediastream/gstreamer/GStreamerRtpReceiverBackend.cpp
+@@ -140,7 +140,9 @@ Ref<RealtimeMediaSource> GStreamerRtpReceiverBackend::createSource(const String&
+ 
+ Ref<RTCRtpTransformBackend> GStreamerRtpReceiverBackend::rtcRtpTransformBackend()
+ {
+-    return GStreamerRtpReceiverTransformBackend::create(m_rtcReceiver);
++    GstWebRTCKind kind = GST_WEBRTC_KIND_UNKNOWN;
++    g_object_get(m_rtcTransceiver.get(), "kind", &kind, nullptr);
++    return GStreamerRtpReceiverTransformBackend::create(m_rtcReceiver, kind == GST_WEBRTC_KIND_VIDEO ? RTCRtpTransformBackend::MediaType::Video : RTCRtpTransformBackend::MediaType::Audio);
+ }
+ 
+ std::unique_ptr<RTCDtlsTransportBackend> GStreamerRtpReceiverBackend::dtlsTransportBackend()
+diff --git a/Source/WebCore/Modules/mediastream/gstreamer/GStreamerRtpReceiverTransformBackend.cpp b/Source/WebCore/Modules/mediastream/gstreamer/GStreamerRtpReceiverTransformBackend.cpp
+index 6e4f1e5b..bfcb02e4 100644
+--- a/Source/WebCore/Modules/mediastream/gstreamer/GStreamerRtpReceiverTransformBackend.cpp
++++ b/Source/WebCore/Modules/mediastream/gstreamer/GStreamerRtpReceiverTransformBackend.cpp
+@@ -22,37 +22,16 @@
+ 
+ #if ENABLE(WEB_RTC) && USE(GSTREAMER_WEBRTC)
+ 
+-#include "NotImplemented.h"
+ 
+ namespace WebCore {
+ 
+-static inline GStreamerRtpReceiverTransformBackend::MediaType mediaTypeFromReceiver(GstWebRTCRTPReceiver*)
+-{
+-    notImplemented();
+-    return RTCRtpTransformBackend::MediaType::Video;
+-}
+-
+-GStreamerRtpReceiverTransformBackend::GStreamerRtpReceiverTransformBackend(const GRefPtr<GstWebRTCRTPReceiver>& rtcReceiver)
+-    : GStreamerRtpTransformBackend(mediaTypeFromReceiver(rtcReceiver.get()), Side::Receiver)
+-    , m_rtcReceiver(rtcReceiver)
++GStreamerRtpReceiverTransformBackend::GStreamerRtpReceiverTransformBackend(MediaType mediaType)
++    : GStreamerRtpTransformBackend(mediaType, Side::Receiver)
+ {
+ }
+ 
+ GStreamerRtpReceiverTransformBackend::~GStreamerRtpReceiverTransformBackend() = default;
+ 
+-void GStreamerRtpReceiverTransformBackend::setTransformableFrameCallback(Callback&& callback)
+-{
+-    setInputCallback(WTF::move(callback));
+-    notImplemented();
+-}
+-
+-bool GStreamerRtpReceiverTransformBackend::requestKeyFrame(const String&)
+-{
+-    ASSERT(mediaType() == MediaType::Video);
+-    notImplemented();
+-    return true;
+-}
+-
+ } // namespace WebCore
+ 
+ #endif // ENABLE(WEB_RTC) && USE(GSTREAMER_WEBRTC)
+diff --git a/Source/WebCore/Modules/mediastream/gstreamer/GStreamerRtpReceiverTransformBackend.h b/Source/WebCore/Modules/mediastream/gstreamer/GStreamerRtpReceiverTransformBackend.h
+index f96503a7..60d5d5d4 100644
+--- a/Source/WebCore/Modules/mediastream/gstreamer/GStreamerRtpReceiverTransformBackend.h
++++ b/Source/WebCore/Modules/mediastream/gstreamer/GStreamerRtpReceiverTransformBackend.h
+@@ -30,17 +30,16 @@ namespace WebCore {
+ 
+ class GStreamerRtpReceiverTransformBackend final : public GStreamerRtpTransformBackend {
+ public:
+-    static Ref<GStreamerRtpReceiverTransformBackend> create(const GRefPtr<GstWebRTCRTPReceiver>& receiver) { return adoptRef(*new GStreamerRtpReceiverTransformBackend(receiver)); }
++    static Ref<GStreamerRtpReceiverTransformBackend> create(const GRefPtr<GstWebRTCRTPReceiver>& receiver, MediaType mediaType)
++    {
++        Ref backend = adoptRef(*new GStreamerRtpReceiverTransformBackend(mediaType));
++        backend->attachTo(G_OBJECT(receiver.get()));
++        return backend;
++    }
+     ~GStreamerRtpReceiverTransformBackend();
+ 
+ private:
+-    explicit GStreamerRtpReceiverTransformBackend(const GRefPtr<GstWebRTCRTPReceiver>&);
+-
+-    // RTCRtpTransformBackend
+-    void setTransformableFrameCallback(Callback&&) final;
+-    bool requestKeyFrame(const String&) final;
+-
+-    GRefPtr<GstWebRTCRTPReceiver> m_rtcReceiver;
++    explicit GStreamerRtpReceiverTransformBackend(MediaType);
+ };
+ 
+ } // namespace WebCore
+diff --git a/Source/WebCore/Modules/mediastream/gstreamer/GStreamerRtpSenderBackend.cpp b/Source/WebCore/Modules/mediastream/gstreamer/GStreamerRtpSenderBackend.cpp
+index 7de865f8..e2efb272 100644
+--- a/Source/WebCore/Modules/mediastream/gstreamer/GStreamerRtpSenderBackend.cpp
++++ b/Source/WebCore/Modules/mediastream/gstreamer/GStreamerRtpSenderBackend.cpp
+@@ -171,6 +171,13 @@ bool GStreamerRtpSenderBackend::replaceTrack(RTCRtpSender& sender, MediaStreamTr
+         GST_DEBUG_OBJECT(m_rtcSender.get(), "No outgoing source yet");
+     });
+ 
++    // A transceiver made to receive only has no source: with a track it needs one, or the
++    // track is never sent once the direction changes.
++    if (newTrack && !hasSource()) {
++        m_source = peerConnectionBackend->addSourceForSender(*this, *newTrack, GUniquePtr<GstStructure>(m_initData ? gst_structure_copy(m_initData.get()) : nullptr));
++        return true;
++    }
++
+     peerConnectionBackend->trackWasReplaced(previousTrackId, newTrack ? newTrack->id() : emptyString());
+     return true;
+ }
+@@ -294,7 +301,9 @@ std::unique_ptr<RTCDTMFSenderBackend> GStreamerRtpSenderBackend::createDTMFBacke
+ 
+ Ref<RTCRtpTransformBackend> GStreamerRtpSenderBackend::rtcRtpTransformBackend()
+ {
+-    return GStreamerRtpSenderTransformBackend::create(m_rtcSender);
++    RefPtr peerConnectionBackend = m_peerConnectionBackend.get();
++    bool isVideo = peerConnectionBackend && peerConnectionBackend->isVideoSender(*this);
++    return GStreamerRtpSenderTransformBackend::create(m_rtcSender, isVideo ? RTCRtpTransformBackend::MediaType::Video : RTCRtpTransformBackend::MediaType::Audio);
+ }
+ 
+ void GStreamerRtpSenderBackend::setMediaStreamIds(const FixedVector<String>&)
+diff --git a/Source/WebCore/Modules/mediastream/gstreamer/GStreamerRtpSenderTransformBackend.cpp b/Source/WebCore/Modules/mediastream/gstreamer/GStreamerRtpSenderTransformBackend.cpp
+index eed2fca5..2caa4fc3 100644
+--- a/Source/WebCore/Modules/mediastream/gstreamer/GStreamerRtpSenderTransformBackend.cpp
++++ b/Source/WebCore/Modules/mediastream/gstreamer/GStreamerRtpSenderTransformBackend.cpp
+@@ -23,40 +23,19 @@
+ #if ENABLE(WEB_RTC) && USE(GSTREAMER_WEBRTC)
+ 
+ #include "ContextDestructionObserverInlines.h"
+-#include "NotImplemented.h"
+ #include <wtf/TZoneMallocInlines.h>
+ 
+ namespace WebCore {
+ 
+ WTF_MAKE_TZONE_ALLOCATED_IMPL(GStreamerRtpSenderTransformBackend);
+ 
+-static inline GStreamerRtpSenderTransformBackend::MediaType mediaTypeFromSender(GstWebRTCRTPSender*)
+-{
+-    notImplemented();
+-    return RTCRtpTransformBackend::MediaType::Video;
+-}
+-
+-GStreamerRtpSenderTransformBackend::GStreamerRtpSenderTransformBackend(const GRefPtr<GstWebRTCRTPSender>& rtcSender)
+-    : GStreamerRtpTransformBackend(mediaTypeFromSender(rtcSender.get()), Side::Sender)
+-    , m_rtcSender(rtcSender)
++GStreamerRtpSenderTransformBackend::GStreamerRtpSenderTransformBackend(MediaType mediaType)
++    : GStreamerRtpTransformBackend(mediaType, Side::Sender)
+ {
+ }
+ 
+ GStreamerRtpSenderTransformBackend::~GStreamerRtpSenderTransformBackend() = default;
+ 
+-void GStreamerRtpSenderTransformBackend::setTransformableFrameCallback(Callback&& callback)
+-{
+-    setInputCallback(WTF::move(callback));
+-    notImplemented();
+-}
+-
+-bool GStreamerRtpSenderTransformBackend::requestKeyFrame(const String&)
+-{
+-    ASSERT(mediaType() == MediaType::Video);
+-    notImplemented();
+-    return true;
+-}
+-
+ } // namespace WebCore
+ 
+ #endif // ENABLE(WEB_RTC) && USE(GSTREAMER_WEBRTC)
+diff --git a/Source/WebCore/Modules/mediastream/gstreamer/GStreamerRtpSenderTransformBackend.h b/Source/WebCore/Modules/mediastream/gstreamer/GStreamerRtpSenderTransformBackend.h
+index 9df4f16f..66dd6c3b 100644
+--- a/Source/WebCore/Modules/mediastream/gstreamer/GStreamerRtpSenderTransformBackend.h
++++ b/Source/WebCore/Modules/mediastream/gstreamer/GStreamerRtpSenderTransformBackend.h
+@@ -34,17 +34,16 @@ class GStreamerSenderTransformer;
+ class GStreamerRtpSenderTransformBackend final : public GStreamerRtpTransformBackend {
+     WTF_MAKE_TZONE_ALLOCATED(GStreamerRtpSenderTransformBackend);
+ public:
+-    static Ref<GStreamerRtpSenderTransformBackend> create(const GRefPtr<GstWebRTCRTPSender>& sender) { return adoptRef(*new GStreamerRtpSenderTransformBackend(sender)); }
++    static Ref<GStreamerRtpSenderTransformBackend> create(const GRefPtr<GstWebRTCRTPSender>& sender, MediaType mediaType)
++    {
++        Ref backend = adoptRef(*new GStreamerRtpSenderTransformBackend(mediaType));
++        backend->attachTo(G_OBJECT(sender.get()));
++        return backend;
++    }
+     ~GStreamerRtpSenderTransformBackend();
+ 
+ private:
+-    explicit GStreamerRtpSenderTransformBackend(const GRefPtr<GstWebRTCRTPSender>&);
+-
+-    // RTCRtpTransformBackend
+-    void setTransformableFrameCallback(Callback&&) final;
+-    bool requestKeyFrame(const String&) final;
+-
+-    GRefPtr<GstWebRTCRTPSender> m_rtcSender;
++    explicit GStreamerRtpSenderTransformBackend(MediaType);
+ };
+ 
+ } // namespace WebCore
+diff --git a/Source/WebCore/Modules/mediastream/gstreamer/GStreamerRtpTransceiverBackend.cpp b/Source/WebCore/Modules/mediastream/gstreamer/GStreamerRtpTransceiverBackend.cpp
+index 538d1f73..bb827c7f 100644
+--- a/Source/WebCore/Modules/mediastream/gstreamer/GStreamerRtpTransceiverBackend.cpp
++++ b/Source/WebCore/Modules/mediastream/gstreamer/GStreamerRtpTransceiverBackend.cpp
+@@ -120,7 +120,7 @@ bool GStreamerRtpTransceiverBackend::stopped() const
+     return m_isStopped;
+ }
+ 
+-[[nodiscard]] static inline ExceptionOr<GRefPtr<GstCaps>> toRtpCodecCapability(const RTCRtpCodec& codec, int& dynamicPayloadType, const String& msid)
++[[nodiscard]] static inline ExceptionOr<GRefPtr<GstCaps>> toRtpCodecCapability(const RTCRtpCodec& codec, const GstCaps* currentCaps, Vector<int>& taken, const String& msid)
+ {
+     if (!codec.mimeType.startsWith("video/"_s) && !codec.mimeType.startsWith("audio/"_s))
+         return Exception { ExceptionCode::InvalidModificationError, "RTCRtpCodec bad mimeType"_s };
+@@ -129,8 +129,7 @@ bool GStreamerRtpTransceiverBackend::stopped() const
+     const auto mediaType = components[0];
+     const auto codecName = components[1];
+ 
+-    int payloadType = payloadTypeForEncodingName(codecName).value_or(dynamicPayloadType++);
+-    GRefPtr caps = adoptGRef(gst_caps_new_simple("application/x-rtp", "media", G_TYPE_STRING, mediaType.ascii().data(), "encoding-name", G_TYPE_STRING, codecName.ascii().data(), "clock-rate", G_TYPE_INT, codec.clockRate, "payload", G_TYPE_INT, payloadType, nullptr));
++    GRefPtr caps = adoptGRef(gst_caps_new_simple("application/x-rtp", "media", G_TYPE_STRING, mediaType.ascii().data(), "encoding-name", G_TYPE_STRING, codecName.ascii().data(), "clock-rate", G_TYPE_INT, codec.clockRate, nullptr));
+     if (codec.channels)
+         gst_caps_set_simple(caps.get(), "channels", G_TYPE_INT, *codec.channels, nullptr);
+ 
+@@ -149,6 +148,30 @@ bool GStreamerRtpTransceiverBackend::stopped() const
+         }
+     }
+ 
++    // In another order, the codecs keep the payload types they had.
++    auto payloadType = payloadTypeForEncodingName(codecName);
++    auto* structure = gst_caps_get_structure(caps.get(), 0);
++    unsigned currentSize = currentCaps ? gst_caps_get_size(currentCaps) : 0;
++    for (unsigned i = 0; i < currentSize && !payloadType; i++) {
++        auto* current = gst_caps_get_structure(currentCaps, i);
++        auto value = gstStructureGet<int>(current, "payload"_s);
++        if (value && !taken.contains(*value) && isSameRtpCodec(current, structure))
++            payloadType = value;
++    }
++    if (!payloadType) {
++        payloadType = firstFreePayloadType([&](int value) {
++            for (unsigned i = 0; i < currentSize; i++) {
++                if (gstStructureGet<int>(gst_caps_get_structure(currentCaps, i), "payload"_s) == value)
++                    return true;
++            }
++            return taken.contains(value);
++        });
++    }
++    if (!payloadType)
++        return Exception { ExceptionCode::InvalidModificationError, "Too many codecs"_s };
++    taken.append(*payloadType);
++    gst_caps_set_simple(caps.get(), "payload", G_TYPE_INT, *payloadType, nullptr);
++
+     if (!msid.isEmpty())
+         gst_caps_set_simple(caps.get(), "a-msid", G_TYPE_STRING, msid.ascii().data(), nullptr);
+ 
+@@ -179,9 +202,9 @@ ExceptionOr<void> GStreamerRtpTransceiverBackend::setCodecPreferences(const Vect
+     }
+ 
+     GRefPtr gstCodecs = adoptGRef(gst_caps_new_empty());
+-    int dynamicPayloadType = 96;
++    Vector<int> takenPayloadTypes;
+     for (auto& codec : codecs) {
+-        auto result = toRtpCodecCapability(codec, dynamicPayloadType, msid);
++        auto result = toRtpCodecCapability(codec, currentCaps.get(), takenPayloadTypes, msid);
+         if (result.hasException())
+             return result.releaseException();
+ 
+diff --git a/Source/WebCore/Modules/mediastream/gstreamer/GStreamerRtpTransformBackend.cpp b/Source/WebCore/Modules/mediastream/gstreamer/GStreamerRtpTransformBackend.cpp
+index 2ec70d5b..463bca49 100644
+--- a/Source/WebCore/Modules/mediastream/gstreamer/GStreamerRtpTransformBackend.cpp
++++ b/Source/WebCore/Modules/mediastream/gstreamer/GStreamerRtpTransformBackend.cpp
+@@ -22,26 +22,242 @@
+ 
+ #if ENABLE(WEB_RTC) && USE(GSTREAMER_WEBRTC)
+ 
+-#include "NotImplemented.h"
++#include "RTCRtpTransformableFrame.h"
++#include <gst/video/video.h>
++#include <wtf/text/MakeString.h>
++
++GST_DEBUG_CATEGORY_STATIC(webkit_webrtc_rtp_transform_debug);
++#define GST_CAT_DEFAULT webkit_webrtc_rtp_transform_debug
+ 
+ namespace WebCore {
+ 
++static constexpr auto backendKey = "webkit-rtp-transform-backend"_s;
++
++// On a buffer that comes from the transform: the probe lets it through.
++static GQuark transformedQuark()
++{
++    static GQuark quark = g_quark_from_static_string("webkit-rtp-transformed");
++    return quark;
++}
++
++class GStreamerRtpTransformableFrame final : public RTCRtpTransformableFrame {
++public:
++    static Ref<GStreamerRtpTransformableFrame> create(GRefPtr<GstPad>&& pad, GRefPtr<GstBuffer>&& buffer, const GStreamerRtpTransformBackend::Stream& stream)
++    {
++        Vector<uint8_t> data(gst_buffer_get_size(buffer.get()));
++        gst_buffer_extract(buffer.get(), 0, data.mutableSpan().data(), data.size());
++        return adoptRef(*new GStreamerRtpTransformableFrame(WTF::move(pad), WTF::move(buffer), WTF::move(data), stream));
++    }
++
++    GstPad* pad() const { return m_pad.get(); }
++
++    GRefPtr<GstBuffer> takeBuffer()
++    {
++        if (!m_buffer || m_data.isEmpty())
++            return nullptr;
++        GRefPtr buffer = adoptGRef(gst_buffer_new_allocate(nullptr, m_data.size(), nullptr));
++        gst_buffer_fill(buffer.get(), 0, m_data.span().data(), m_data.size());
++        gst_buffer_copy_into(buffer.get(), m_buffer.get(), GST_BUFFER_COPY_METADATA, 0, -1);
++        gst_mini_object_set_qdata(GST_MINI_OBJECT_CAST(buffer.get()), transformedQuark(), GINT_TO_POINTER(1), nullptr);
++        m_buffer = nullptr;
++        return buffer;
++    }
++
++private:
++    GStreamerRtpTransformableFrame(GRefPtr<GstPad>&& pad, GRefPtr<GstBuffer>&& buffer, Vector<uint8_t>&& data, const GStreamerRtpTransformBackend::Stream& stream)
++        : m_pad(WTF::move(pad))
++        , m_buffer(WTF::move(buffer))
++        , m_data(WTF::move(data))
++        , m_stream({ stream.isVideo, stream.ssrc, stream.payloadType, stream.clockRate, stream.mimeType.isolatedCopy() })
++        , m_isKeyFrame(!GST_BUFFER_FLAG_IS_SET(m_buffer.get(), GST_BUFFER_FLAG_DELTA_UNIT))
++    {
++        // The stream's clock from the buffer's time: the payloader adds its own offset later.
++        if (GST_BUFFER_PTS_IS_VALID(m_buffer.get()) && m_stream.clockRate > 0)
++            m_rtpTimestamp = static_cast<uint32_t>(gst_util_uint64_scale(GST_BUFFER_PTS(m_buffer.get()), m_stream.clockRate, GST_SECOND));
++    }
++
++    std::span<const uint8_t> data() const final { return m_data.span(); }
++    void setData(std::span<const uint8_t> data) final { m_data = Vector<uint8_t>(data); }
++
++    uint64_t timestamp() const final { return m_rtpTimestamp; }
++    bool isKeyFrame() const final { return m_isKeyFrame; }
++
++    RTCEncodedAudioFrameMetadata audioMetadata() const final
++    {
++        if (m_audioMetadata)
++            return *m_audioMetadata;
++        RTCEncodedAudioFrameMetadata metadata;
++        metadata.synchronizationSource = m_stream.ssrc;
++        metadata.payloadType = static_cast<uint8_t>(m_stream.payloadType);
++        metadata.contributingSources = Vector<uint32_t> { };
++        metadata.rtpTimestamp = m_rtpTimestamp;
++        metadata.mimeType = m_stream.mimeType;
++        return metadata;
++    }
++
++    RTCEncodedVideoFrameMetadata videoMetadata() const final
++    {
++        if (m_videoMetadata)
++            return *m_videoMetadata;
++        RTCEncodedVideoFrameMetadata metadata;
++        metadata.synchronizationSource = m_stream.ssrc;
++        metadata.payloadType = static_cast<uint8_t>(m_stream.payloadType);
++        metadata.contributingSources = Vector<uint32_t> { };
++        metadata.rtpTimestamp = m_rtpTimestamp;
++        metadata.mimeType = m_stream.mimeType;
++        return metadata;
++    }
++
++    Ref<RTCRtpTransformableFrame> clone() final
++    {
++        Ref frame = adoptRef(*new GStreamerRtpTransformableFrame(GRefPtr(m_pad), GRefPtr(m_buffer), Vector<uint8_t>(m_data), m_stream, m_rtpTimestamp, m_isKeyFrame));
++        frame->m_audioMetadata = m_audioMetadata;
++        frame->m_videoMetadata = m_videoMetadata;
++        return frame;
++    }
++
++    GStreamerRtpTransformableFrame(GRefPtr<GstPad>&& pad, GRefPtr<GstBuffer>&& buffer, Vector<uint8_t>&& data, const GStreamerRtpTransformBackend::Stream& stream, uint32_t rtpTimestamp, bool isKeyFrame)
++        : m_pad(WTF::move(pad))
++        , m_buffer(WTF::move(buffer))
++        , m_data(WTF::move(data))
++        , m_stream({ stream.isVideo, stream.ssrc, stream.payloadType, stream.clockRate, stream.mimeType.isolatedCopy() })
++        , m_rtpTimestamp(rtpTimestamp)
++        , m_isKeyFrame(isKeyFrame)
++    {
++    }
++
++    void setOptions(const RTCEncodedAudioFrameMetadata& metadata) final { m_audioMetadata = metadata; }
++    void setOptions(const RTCEncodedVideoFrameMetadata& metadata) final { m_videoMetadata = metadata; }
++
++    GRefPtr<GstPad> m_pad;
++    GRefPtr<GstBuffer> m_buffer;
++    Vector<uint8_t> m_data;
++    GStreamerRtpTransformBackend::Stream m_stream;
++    uint32_t m_rtpTimestamp { 0 };
++    bool m_isKeyFrame { false };
++    std::optional<RTCEncodedAudioFrameMetadata> m_audioMetadata;
++    std::optional<RTCEncodedVideoFrameMetadata> m_videoMetadata;
++};
++
++GStreamerRtpTransformBackend::GStreamerRtpTransformBackend(MediaType mediaType, Side side)
++    : m_mediaType(mediaType)
++    , m_side(side)
++    , m_outputQueue(WorkQueue::create("RTP transform output"_s))
++{
++    static std::once_flag debugRegisteredFlag;
++    std::call_once(debugRegisteredFlag, [] {
++        GST_DEBUG_CATEGORY_INIT(webkit_webrtc_rtp_transform_debug, "webkitwebrtcrtptransform", 0, "WebKit WebRTC RTP transform");
++    });
++}
++
++void GStreamerRtpTransformBackend::attachTo(GObject* owner)
++{
++    ref();
++    g_object_set_data_full(owner, backendKey.characters(), static_cast<GStreamerRtpTransformBackend*>(this), [](gpointer data) {
++        static_cast<GStreamerRtpTransformBackend*>(data)->deref();
++    });
++}
++
++void GStreamerRtpTransformBackend::installProbe(GstPad* pad, GObject* owner, Stream&& stream)
++{
++    static constexpr auto probeKey = "webkit-rtp-transform-probe"_s;
++    if (!pad || !owner || g_object_get_data(G_OBJECT(pad), probeKey.characters()))
++        return;
++    g_object_set_data(G_OBJECT(pad), probeKey.characters(), GINT_TO_POINTER(1));
++
++    struct ProbeData {
++        GRefPtr<GObject> owner;
++        Stream stream;
++    };
++    gst_pad_add_probe(pad, GST_PAD_PROBE_TYPE_BUFFER, [](GstPad* pad, GstPadProbeInfo* info, gpointer userData) -> GstPadProbeReturn {
++        auto* buffer = GST_PAD_PROBE_INFO_BUFFER(info);
++        if (gst_mini_object_get_qdata(GST_MINI_OBJECT_CAST(buffer), transformedQuark()))
++            return GST_PAD_PROBE_OK;
++        auto* data = static_cast<ProbeData*>(userData);
++        auto* found = static_cast<GStreamerRtpTransformBackend*>(g_object_dup_data(data->owner.get(), backendKey.characters(), [](gpointer value, gpointer) -> gpointer {
++            if (value)
++                static_cast<GStreamerRtpTransformBackend*>(value)->ref();
++            return value;
++        }, nullptr));
++        if (!found)
++            return GST_PAD_PROBE_OK;
++        Ref backend = adoptRef(*found);
++        return backend->transform(pad, buffer, data->stream) ? GST_PAD_PROBE_DROP : GST_PAD_PROBE_OK;
++    }, new ProbeData { GRefPtr<GObject>(owner), WTF::move(stream) }, [](gpointer data) {
++        delete static_cast<ProbeData*>(data);
++    });
++}
++
++// Whether the frame is the transform's from now on.
++bool GStreamerRtpTransformBackend::transform(GstPad* pad, GstBuffer* buffer, const Stream& stream)
++{
++    Locker locker { m_inputCallbackLock };
++    if (m_isCleared)
++        return false;
++    // Not ready yet: nothing goes on as it is, the page may be about to encrypt it.
++    if (!m_inputCallback)
++        return true;
++    if (m_pad.get() != pad)
++        m_pad = pad;
++    m_inputCallback(GStreamerRtpTransformableFrame::create(GRefPtr<GstPad>(pad), GRefPtr<GstBuffer>(buffer), stream));
++    return true;
++}
++
+ void GStreamerRtpTransformBackend::setInputCallback(Callback&& callback)
+ {
+     Locker holdLock { m_inputCallbackLock };
++    m_isCleared = !callback;
++    if (m_isCleared)
++        m_pad = nullptr;
+     m_inputCallback = WTF::move(callback);
+ }
+ 
++void GStreamerRtpTransformBackend::setTransformableFrameCallback(Callback&& callback)
++{
++    setInputCallback(WTF::move(callback));
++}
++
+ void GStreamerRtpTransformBackend::clearTransformableFrameCallback()
+ {
+     setInputCallback({ });
+ }
+ 
+-void GStreamerRtpTransformBackend::processTransformedFrame(RTCRtpTransformableFrame&)
++void GStreamerRtpTransformBackend::processTransformedFrame(RTCRtpTransformableFrame& frame)
+ {
+-    notImplemented();
++    auto& gstFrame = static_cast<GStreamerRtpTransformableFrame&>(frame);
++    auto buffer = gstFrame.takeBuffer();
++    if (!buffer)
++        return;
++
++    // Not from here, the page's worker: what follows may wait (a stream not connected yet),
++    // and every other stream's frames are the worker's too.
++    static constexpr unsigned maxPendingFrames = 100;
++    if (m_pendingFrames >= maxPendingFrames) {
++        GST_WARNING_OBJECT(gstFrame.pad(), "The frames do not move on, one is dropped");
++        return;
++    }
++    m_pendingFrames++;
++    m_outputQueue->dispatch([protectedThis = Ref { *this }, pad = GRefPtr<GstPad>(gstFrame.pad()), buffer = WTF::move(buffer)]() mutable {
++        // The encoder never sees this result: a stream that refuses its frames is silent, not wrong.
++        auto result = gst_pad_push(pad.get(), buffer.leakRef());
++        if (result != GST_FLOW_OK)
++            GST_WARNING_OBJECT(pad.get(), "Frame refused: %s", gst_flow_get_name(result));
++        protectedThis->m_pendingFrames--;
++    });
+ }
+ 
++bool GStreamerRtpTransformBackend::requestKeyFrame(const String&)
++{
++    GRefPtr<GstPad> pad;
++    {
++        Locker locker { m_inputCallbackLock };
++        pad = m_pad;
++    }
++    return pad && gst_pad_send_event(pad.get(), gst_video_event_new_upstream_force_key_unit(GST_CLOCK_TIME_NONE, TRUE, 0));
++}
++
++#undef GST_CAT_DEFAULT
++
+ } // namespace WebCore
+ 
+ #endif // ENABLE(WEB_RTC) && USE(GSTREAMER_WEBRTC)
+diff --git a/Source/WebCore/Modules/mediastream/gstreamer/GStreamerRtpTransformBackend.h b/Source/WebCore/Modules/mediastream/gstreamer/GStreamerRtpTransformBackend.h
+index 1de77175..6a1e8f64 100644
+--- a/Source/WebCore/Modules/mediastream/gstreamer/GStreamerRtpTransformBackend.h
++++ b/Source/WebCore/Modules/mediastream/gstreamer/GStreamerRtpTransformBackend.h
+@@ -22,38 +22,57 @@
+ #if ENABLE(WEB_RTC) && USE(GSTREAMER_WEBRTC)
+ 
+ #include "RTCRtpTransformBackend.h"
++#include "GRefPtrGStreamer.h"
++#include <atomic>
+ #include <wtf/Lock.h>
++#include <wtf/WorkQueue.h>
+ 
+ namespace WebCore {
+ 
++// The encoded frames of a sender (between its encoder and its payloader) or of a receiver
++// (between its depayloader and its decoder) go to the page's transform, and what comes back
++// goes on in their place. The backend is kept by the GstWebRTCRTPSender or Receiver, which
++// the pads' probes ask at each frame: a transform can come before or after the stream.
+ class GStreamerRtpTransformBackend : public RTCRtpTransformBackend {
++public:
++    struct Stream {
++        bool isVideo { false };
++        uint32_t ssrc { 0 };
++        int payloadType { 0 };
++        int clockRate { 0 };
++        String mimeType;
++    };
++    static void installProbe(GstPad*, GObject* senderOrReceiver, Stream&&);
++
+ protected:
+     GStreamerRtpTransformBackend(MediaType, Side);
+     void setInputCallback(Callback&&);
++    void attachTo(GObject* senderOrReceiver);
++    bool requestKeyFrame(const String&) final;
+ 
+-protected:
+     MediaType mediaType() const final { return m_mediaType; }
+ 
+ private:
+     // RTCRtpTransformBackend
++    void setTransformableFrameCallback(Callback&&) final;
+     void processTransformedFrame(RTCRtpTransformableFrame&) final;
+     void clearTransformableFrameCallback() final;
+     Side side() const final { return m_side; }
+ 
++    bool transform(GstPad*, GstBuffer*, const Stream&);
++
+     MediaType m_mediaType;
+     Side m_side;
+ 
+     Lock m_inputCallbackLock;
+-    Callback m_inputCallback;
++    Callback m_inputCallback WTF_GUARDED_BY_LOCK(m_inputCallbackLock);
++    bool m_isCleared WTF_GUARDED_BY_LOCK(m_inputCallbackLock) { false };
++    GRefPtr<GstPad> m_pad WTF_GUARDED_BY_LOCK(m_inputCallbackLock);
+ 
++    const Ref<WorkQueue> m_outputQueue;
++    std::atomic<unsigned> m_pendingFrames { 0 };
+ };
+ 
+-inline GStreamerRtpTransformBackend::GStreamerRtpTransformBackend(MediaType mediaType, Side side)
+-    : m_mediaType(mediaType)
+-    , m_side(side)
+-{
+-}
+-
+ } // namespace WebCore
+ 
+ #endif // ENABLE(WEB_RTC) && USE(GSTREAMER_WEBRTC)
+diff --git a/Source/WebCore/Modules/mediastream/gstreamer/GStreamerWebRTCUtils.cpp b/Source/WebCore/Modules/mediastream/gstreamer/GStreamerWebRTCUtils.cpp
+index 56ddb34d..91b8b2e7 100644
+--- a/Source/WebCore/Modules/mediastream/gstreamer/GStreamerWebRTCUtils.cpp
++++ b/Source/WebCore/Modules/mediastream/gstreamer/GStreamerWebRTCUtils.cpp
+@@ -559,6 +559,48 @@ std::optional<int> payloadTypeForEncodingName(const String& encodingName)
+     return { };
+ }
+ 
++bool isSameRtpCodec(const GstStructure* a, const GstStructure* b)
++{
++    auto name = [](const GstStructure* structure) {
++        auto value = gstStructureGetString(structure, "encoding-name"_s);
++        return value ? String(value.span()) : emptyString();
++    };
++    auto nameA = name(a);
++    if (nameA.isEmpty() || !equalIgnoringASCIICase(nameA, name(b)))
++        return false;
++    if (gstStructureGet<int>(a, "clock-rate"_s) != gstStructureGet<int>(b, "clock-rate"_s))
++        return false;
++
++    // Only what makes another codec of it: the other parameters (minptime, usedtx...)
++    // change with the peer's answer.
++    auto parameter = [](const GstStructure* structure, ASCIILiteral field, ASCIILiteral defaultValue) -> String {
++        auto* value = gst_structure_get_value(structure, field.characters());
++        if (!value)
++            return defaultValue;
++        GUniquePtr<char> text(gst_value_serialize(value));
++        return text ? String::fromUTF8(text.get()).convertToASCIILowercase() : String(defaultValue);
++    };
++    for (auto field : { "packetization-mode"_s, "profile-id"_s, "profile"_s, "apt"_s }) {
++        if (parameter(a, field, "0"_s) != parameter(b, field, "0"_s))
++            return false;
++    }
++    // H.264: the profile and its constraints, not the level.
++    return parameter(a, "profile-level-id"_s, "42e01f"_s).left(4) == parameter(b, "profile-level-id"_s, "42e01f"_s).left(4);
++}
++
++std::optional<int> firstFreePayloadType(NOESCAPE const Function<bool(int)>& isUsed)
++{
++    for (int payloadType = 96; payloadType < 128; payloadType++) {
++        if (!isUsed(payloadType))
++            return payloadType;
++    }
++    for (int payloadType = 35; payloadType < 64; payloadType++) {
++        if (!isUsed(payloadType))
++            return payloadType;
++    }
++    return { };
++}
++
+ GRefPtr<GstCaps> capsFromRtpCapabilities(const RTPHeaderExtensionMapping& extensionMapping, const RTCRtpCapabilities& capabilities, Function<void(GstStructure*)> supplementCapsCallback)
+ {
+     GRefPtr caps = adoptGRef(gst_caps_new_empty());
+@@ -1088,7 +1130,7 @@ GRefPtr<GstCaps> extractMidAndRidFromRTPBuffer(const GstMappedRtpBuffer& buffer,
+         if (!mid.empty()) {
+             // FIXME: Move this to CStringView as soon as it gains a span constructor.
+             CString midString(mid);
+-            gst_caps_set_simple(mediaCaps.get(), "a-mid", G_TYPE_STRING, midString.data(), nullptr);
++            gst_caps_set_simple(mediaCaps.get(), "a-mid", G_TYPE_STRING, midString.data(), "packet-mid", G_TYPE_STRING, midString.data(), nullptr);
+ 
+             if (!rid.empty()) {
+                 // FIXME: Move this to CStringView as soon as it gains a span constructor.
+diff --git a/Source/WebCore/Modules/mediastream/gstreamer/GStreamerWebRTCUtils.h b/Source/WebCore/Modules/mediastream/gstreamer/GStreamerWebRTCUtils.h
+index 6fefd87d..19645ced 100644
+--- a/Source/WebCore/Modules/mediastream/gstreamer/GStreamerWebRTCUtils.h
++++ b/Source/WebCore/Modules/mediastream/gstreamer/GStreamerWebRTCUtils.h
+@@ -347,6 +347,11 @@ private:
+ 
+ std::optional<int> payloadTypeForEncodingName(const String& encodingName);
+ 
++// Whether two RTP caps structures are the same codec, whatever their payload types.
++bool isSameRtpCodec(const GstStructure*, const GstStructure*);
++// A free dynamic payload type (96-127, then 35-63), none when all are in use.
++std::optional<int> firstFreePayloadType(NOESCAPE const Function<bool(int)>& isUsed);
++
+ using RTPHeaderExtensionMapping = HashMap<String, uint8_t>;
+ 
+ [[nodiscard]] GRefPtr<GstCaps> capsFromRtpCapabilities(const RTPHeaderExtensionMapping&, const RTCRtpCapabilities&, Function<void(GstStructure*)> supplementCapsCallback);
 diff --git a/Source/WebCore/PAL/pal/PlatformWPE.cmake b/Source/WebCore/PAL/pal/PlatformWPE.cmake
 index 3d2bf0ab..818c4e31 100644
 --- a/Source/WebCore/PAL/pal/PlatformWPE.cmake
@@ -1218,6 +2169,98 @@ index 93a8e71c..5265060d 100644
      static NeverDestroyed<String> platformName = [] {
          struct utsname osname;
          return uname(&osname) >= 0 ? makeString(unsafeSpan(osname.sysname), " "_s, unsafeSpan(osname.machine)) : emptyString();
+diff --git a/Source/WebCore/platform/audio/gstreamer/AudioSourceProviderGStreamer.cpp b/Source/WebCore/platform/audio/gstreamer/AudioSourceProviderGStreamer.cpp
+index ad4e68ae..12ea6b97 100644
+--- a/Source/WebCore/platform/audio/gstreamer/AudioSourceProviderGStreamer.cpp
++++ b/Source/WebCore/platform/audio/gstreamer/AudioSourceProviderGStreamer.cpp
+@@ -109,6 +109,34 @@ void AudioSourceProviderGStreamer::initialize()
+ }
+ 
+ #if ENABLE(MEDIA_STREAM)
++// An ended track never has sound again, but its node lives until the page disconnects it: without
++// this its pipeline would go on too, some threads and descriptors for every voice of every call.
++class EndedTrackObserver final : public RefCounted<EndedTrackObserver>, public MediaStreamTrackPrivateObserver {
++public:
++    static Ref<EndedTrackObserver> create(AudioSourceProviderGStreamer& provider) { return adoptRef(*new EndedTrackObserver(provider)); }
++
++    void ref() const final { RefCounted::ref(); }
++    void deref() const final { RefCounted::deref(); }
++
++private:
++    explicit EndedTrackObserver(AudioSourceProviderGStreamer& provider)
++        : m_provider(provider)
++    {
++    }
++
++    void trackEnded(MediaStreamTrackPrivate&) final
++    {
++        Ref protectedThis { *this };
++        m_provider.releasePipeline();
++    }
++    void trackMutedChanged(MediaStreamTrackPrivate&) final { }
++    void trackSettingsChanged(MediaStreamTrackPrivate&) final { }
++    void trackEnabledChanged(MediaStreamTrackPrivate&) final { }
++
++    AudioSourceProviderGStreamer& m_provider; // Its pipeline owns this observer.
++};
++static constexpr auto endedTrackObserverKey = "webkit-ended-track-observer"_s;
++
+ AudioSourceProviderGStreamer::AudioSourceProviderGStreamer(MediaStreamTrackPrivate& source)
+     : m_captureSource(source)
+     , m_notifier(MainThreadNotifier<MainThreadNotification>::create())
+@@ -184,6 +212,27 @@ AudioSourceProviderGStreamer::AudioSourceProviderGStreamer(MediaStreamTrackPriva
+     });
+ 
+     g_object_set(decodebin, "uri", "mediastream://", nullptr);
++
++    Ref observer = EndedTrackObserver::create(*this);
++    source.addObserver(observer.get());
++    g_object_set_data_full(G_OBJECT(m_pipeline.get()), endedTrackObserverKey.characters(), &observer.leakRef(), [](gpointer data) {
++        static_cast<EndedTrackObserver*>(data)->deref();
++    });
++}
++#endif
++
++#if ENABLE(MEDIA_STREAM)
++void AudioSourceProviderGStreamer::releasePipeline()
++{
++    ASSERT(isMainThread());
++    GRefPtr pipeline = std::exchange(m_pipeline, nullptr);
++    if (!pipeline)
++        return;
++
++    disconnectSimpleBusMessageCallback(pipeline.get());
++    unregisterPipeline(pipeline);
++    gst_element_set_state(pipeline.get(), GST_STATE_NULL);
++    g_object_set_data(G_OBJECT(pipeline.get()), endedTrackObserverKey.characters(), nullptr);
+ }
+ #endif
+ 
+@@ -200,11 +249,7 @@ AudioSourceProviderGStreamer::~AudioSourceProviderGStreamer()
+ 
+     setClient(nullptr);
+ #if ENABLE(MEDIA_STREAM)
+-    if (m_pipeline) {
+-        disconnectSimpleBusMessageCallback(m_pipeline.get());
+-        unregisterPipeline(m_pipeline);
+-        gst_element_set_state(m_pipeline.get(), GST_STATE_NULL);
+-    }
++    releasePipeline();
+ #endif
+     ASP_DEBUG("Disposing DONE");
+ }
+diff --git a/Source/WebCore/platform/audio/gstreamer/AudioSourceProviderGStreamer.h b/Source/WebCore/platform/audio/gstreamer/AudioSourceProviderGStreamer.h
+index 641b5d52..abc3b434 100644
+--- a/Source/WebCore/platform/audio/gstreamer/AudioSourceProviderGStreamer.h
++++ b/Source/WebCore/platform/audio/gstreamer/AudioSourceProviderGStreamer.h
+@@ -54,6 +54,7 @@ public:
+         return adoptRef(*new AudioSourceProviderGStreamer(source));
+     }
+     AudioSourceProviderGStreamer(MediaStreamTrackPrivate&);
++    void releasePipeline();
+ #endif
+ 
+     void configureAudioBin(GstElement* audioBin, GstElement* audioSink);
 diff --git a/Source/WebCore/platform/glib/UserAgentGLib.cpp b/Source/WebCore/platform/glib/UserAgentGLib.cpp
 index 582eb782..b47da057 100644
 --- a/Source/WebCore/platform/glib/UserAgentGLib.cpp
@@ -1252,6 +2295,389 @@ index f8661f7f..46127d49 100644
      GUniqueOutPtr<char> downloadFileChars;
      g_object_get(player->m_downloadBuffer.get(), "temp-location", &downloadFileChars.outPtr(), nullptr);
      auto downloadFile = GMallocString::unsafeAdoptFromUTF8(WTF::move(downloadFileChars));
+diff --git a/Source/WebCore/platform/mediastream/gstreamer/GStreamerIncomingTrackProcessor.cpp b/Source/WebCore/platform/mediastream/gstreamer/GStreamerIncomingTrackProcessor.cpp
+index 9310c1b3..976865c7 100644
+--- a/Source/WebCore/platform/mediastream/gstreamer/GStreamerIncomingTrackProcessor.cpp
++++ b/Source/WebCore/platform/mediastream/gstreamer/GStreamerIncomingTrackProcessor.cpp
+@@ -19,6 +19,8 @@
+ #include "config.h"
+ #include "GStreamerIncomingTrackProcessor.h"
+ 
++#include "GStreamerRtpTransformBackend.h"
++
+ #if USE(GSTREAMER_WEBRTC)
+ 
+ #include "GStreamerCommon.h"
+@@ -83,8 +85,36 @@ void GStreamerIncomingTrackProcessor::configure(ThreadSafeWeakPtr<GStreamerMedia
+ 
+     g_object_get(m_pad.get(), "transceiver", &m_data.transceiver.outPtr(), nullptr);
+ 
++    // The caps are found by payload type: with the same one in several m-lines they are the
++    // first m-line's. The packet's own mid tells whose it is, else the transceiver, which is
++    // the SSRC's when the description has it.
++    if (auto packetMid = gstStructureGetString(structure, "packet-mid"_s)) {
++        m_data.mid = packetMid.span();
++        if (m_sdpMsIdAndTrackId.second.isEmpty())
++            retrieveMediaStreamAndTrackIdFromSDP();
++    } else if (m_data.transceiver) {
++        GUniqueOutPtr<char> mid;
++        g_object_get(m_data.transceiver.get(), "mid", &mid.outPtr(), nullptr);
++        if (mid)
++            m_data.mid = String::fromUTF8(mid.get());
++        if (m_sdpMsIdAndTrackId.second.isEmpty())
++            retrieveMediaStreamAndTrackIdFromSDP();
++    }
++
++    // webrtcbin gave the first m-line's when the description did not have the SSRC.
++    if (auto endPoint = m_endPoint.get(); endPoint && !m_data.mid.isEmpty()) {
++        forEachTransceiver(endPoint->webrtcBin(), [&](auto&& transceiver) -> bool {
++            GUniqueOutPtr<char> mid;
++            g_object_get(transceiver.get(), "mid", &mid.outPtr(), nullptr);
++            if (!mid || m_data.mid != String::fromUTF8(mid.get()))
++                return false;
++            m_data.transceiver = WTF::move(transceiver);
++            return true;
++        });
++    }
++
+     auto msIdAttribute = gstStructureGetString(structure, "a-msid"_s);
+-    if (!msIdAttribute.isEmpty()) {
++    if (m_sdpMsIdAndTrackId.second.isEmpty() && !msIdAttribute.isEmpty()) {
+         if (startsWith(msIdAttribute.span(), " "_s))
+             m_sdpMsIdAndTrackId = { emptyString(), msIdAttribute.span().subspan(1) };
+         else {
+@@ -165,9 +195,23 @@ void GStreamerIncomingTrackProcessor::retrieveMediaStreamAndTrackIdFromSDP()
+     GUniqueOutPtr<GstWebRTCSessionDescription> description;
+     g_object_get(endPoint->webrtcBin(), "remote-description", &description.outPtr(), nullptr);
+ 
+-    unsigned mLineIndex;
+-    g_object_get(m_data.transceiver.get(), "mlineindex", &mLineIndex, nullptr);
+-    const auto media = gst_sdp_message_get_media(description->sdp, mLineIndex);
++    if (!description)
++        return;
++
++    const GstSDPMedia* media = nullptr;
++    for (unsigned i = 0; i < gst_sdp_message_medias_len(description->sdp) && !m_data.mid.isEmpty(); i++) {
++        const auto* candidate = gst_sdp_message_get_media(description->sdp, i);
++        auto mid = CStringView::unsafeFromUTF8(gst_sdp_media_get_attribute_val(candidate, "mid"));
++        if (mid && m_data.mid == String(mid.span())) {
++            media = candidate;
++            break;
++        }
++    }
++    if (!media && m_data.transceiver) {
++        unsigned mLineIndex;
++        g_object_get(m_data.transceiver.get(), "mlineindex", &mLineIndex, nullptr);
++        media = gst_sdp_message_get_media(description->sdp, mLineIndex);
++    }
+     if (!media) [[unlikely]]
+         return;
+ 
+@@ -226,6 +270,7 @@ GRefPtr<GstElement> GStreamerIncomingTrackProcessor::incomingTrackProcessor()
+         configureVideoRTPDepayloader(element);
+         GRefPtr pad = adoptGRef(gst_element_get_static_pad(element, "sink"));
+         self->installRtpBufferPadProbe(pad);
++        self->installTransformProbe(element);
+     }), new ThreadSafeWeakPtr { *this }, [](gpointer data, GClosure*) {
+         delete static_cast<ThreadSafeWeakPtr<GStreamerIncomingTrackProcessor>*>(data);
+     }, static_cast<GConnectFlags>(0));
+@@ -324,6 +369,7 @@ GRefPtr<GstElement> GStreamerIncomingTrackProcessor::createParser()
+         configureVideoRTPDepayloader(element);
+         GRefPtr pad = adoptGRef(gst_element_get_static_pad(element, "sink"));
+         self->installRtpBufferPadProbe(pad);
++        self->installTransformProbe(element);
+     }), new ThreadSafeWeakPtr { *this }, [](gpointer data, GClosure*) {
+         delete static_cast<ThreadSafeWeakPtr<GStreamerIncomingTrackProcessor>*>(data);
+     }, static_cast<GConnectFlags>(0));
+@@ -358,6 +404,27 @@ GRefPtr<GstElement> GStreamerIncomingTrackProcessor::createParser()
+     return parsebin;
+ }
+ 
++void GStreamerIncomingTrackProcessor::installTransformProbe(GstElement* depayloader)
++{
++    if (!m_data.transceiver)
++        return;
++    GRefPtr<GstWebRTCRTPReceiver> receiver;
++    g_object_get(m_data.transceiver.get(), "receiver", &receiver.outPtr(), nullptr);
++    if (!receiver)
++        return;
++
++    GStreamerRtpTransformBackend::Stream stream;
++    stream.isVideo = m_data.type == RealtimeMediaSource::Type::Video;
++    stream.ssrc = m_data.ssrc;
++    auto structure = gst_caps_get_structure(m_data.caps.get(), 0);
++    stream.payloadType = gstStructureGet<int>(structure, "payload"_s).value_or(0);
++    stream.clockRate = gstStructureGet<int>(structure, "clock-rate"_s).value_or(0);
++    if (auto name = gstStructureGetString(structure, "encoding-name"_s))
++        stream.mimeType = makeString(stream.isVideo ? "video/"_s : "audio/"_s, String(name.span()).convertToASCIILowercase());
++    GRefPtr pad = adoptGRef(gst_element_get_static_pad(depayloader, "src"));
++    GStreamerRtpTransformBackend::installProbe(pad.get(), G_OBJECT(receiver.get()), WTF::move(stream));
++}
++
+ void GStreamerIncomingTrackProcessor::installRtpBufferPadProbe(const GRefPtr<GstPad>& pad)
+ {
+     gst_pad_add_probe(pad.get(), static_cast<GstPadProbeType>(GST_PAD_PROBE_TYPE_BUFFER), [](GstPad*, GstPadProbeInfo* info, gpointer userData) -> GstPadProbeReturn {
+diff --git a/Source/WebCore/platform/mediastream/gstreamer/GStreamerIncomingTrackProcessor.h b/Source/WebCore/platform/mediastream/gstreamer/GStreamerIncomingTrackProcessor.h
+index 10811a76..c3294574 100644
+--- a/Source/WebCore/platform/mediastream/gstreamer/GStreamerIncomingTrackProcessor.h
++++ b/Source/WebCore/platform/mediastream/gstreamer/GStreamerIncomingTrackProcessor.h
+@@ -59,6 +59,7 @@ private:
+     GRefPtr<GstElement> createParser();
+ 
+     void installRtpBufferPadProbe(const GRefPtr<GstPad>&);
++    void installTransformProbe(GstElement* depayloader);
+ 
+     void trackReady();
+     void trackHasReceivedFirstPacket();
+diff --git a/Source/WebCore/platform/mediastream/gstreamer/GStreamerMediaStreamSource.cpp b/Source/WebCore/platform/mediastream/gstreamer/GStreamerMediaStreamSource.cpp
+index d35ac8e9..3382db4d 100644
+--- a/Source/WebCore/platform/mediastream/gstreamer/GStreamerMediaStreamSource.cpp
++++ b/Source/WebCore/platform/mediastream/gstreamer/GStreamerMediaStreamSource.cpp
+@@ -1162,6 +1162,14 @@ static void webkitMediaStreamSrcDispose(GObject* object)
+ {
+     auto self = WEBKIT_MEDIA_STREAM_SRC_CAST(object);
+ 
++    if (!isMainThread()) {
++        // The last reference can go in a thread that delivers sound or video, under the lock of the
++        // track source observers; the clean-up below takes it in the main thread. Waiting here for
++        // the main thread would stop both for good: the object is kept, for the main thread to drop.
++        callOnMainThread([element = adoptGRef(GST_ELEMENT_CAST(g_object_ref(object)))] { });
++        return;
++    }
++
+     GST_DEBUG_OBJECT(self, "Disposing");
+     callOnMainThreadAndWait([self] {
+         auto priv = self->priv;
+diff --git a/Source/WebCore/platform/mediastream/gstreamer/GStreamerRTPPacketizer.cpp b/Source/WebCore/platform/mediastream/gstreamer/GStreamerRTPPacketizer.cpp
+index eedaea91..038543e6 100644
+--- a/Source/WebCore/platform/mediastream/gstreamer/GStreamerRTPPacketizer.cpp
++++ b/Source/WebCore/platform/mediastream/gstreamer/GStreamerRTPPacketizer.cpp
+@@ -23,6 +23,7 @@
+ #if USE(GSTREAMER_WEBRTC)
+ 
+ #include "GStreamerCommon.h"
++#include "GStreamerRtpTransformBackend.h"
+ #include "GStreamerWebRTCCommon.h"
+ #include <gst/rtp/rtp.h>
+ #include <wtf/PrintStream.h>
+@@ -116,6 +117,22 @@ void GStreamerRTPPacketizer::configureExtensions()
+     g_signal_emit_by_name(m_payloader.get(), "add-extension", extension.get());
+ }
+ 
++void GStreamerRTPPacketizer::setSender(GstWebRTCRTPSender* sender)
++{
++    GRefPtr pad = adoptGRef(gst_element_get_static_pad(m_encoder.get(), "src"));
++    GStreamerRtpTransformBackend::Stream stream;
++    if (auto parameters = rtpParameters()) {
++        auto media = gstStructureGetString(parameters.get(), "media"_s);
++        stream.isVideo = media == "video"_s;
++        stream.ssrc = gstStructureGet<unsigned>(parameters.get(), "ssrc"_s).value_or(0);
++        stream.clockRate = gstStructureGet<int>(parameters.get(), "clock-rate"_s).value_or(0);
++        if (auto name = gstStructureGetString(parameters.get(), "encoding-name"_s))
++            stream.mimeType = makeString(stream.isVideo ? "video/"_s : "audio/"_s, String(name.span()).convertToASCIILowercase());
++    }
++    stream.payloadType = payloadType().value_or(0);
++    GStreamerRtpTransformBackend::installProbe(pad.get(), G_OBJECT(sender), WTF::move(stream));
++}
++
+ void GStreamerRTPPacketizer::ensureMidExtension(const String& mid)
+ {
+     if (!gst_check_version(1, 24, 0)) {
+@@ -151,9 +168,24 @@ void GStreamerRTPPacketizer::ensureMidExtension(const String& mid)
+     if (m_midExtension)
+         return;
+ 
++    // The identifier is the one the description has for it, or the peer reads another extension.
++    unsigned identifier = totalExtensions + 1;
++    if (auto parameters = rtpParameters()) {
++        gstStructureForeach(parameters.get(), [&](auto id, const auto value) -> bool {
++            auto name = gstIdToString(id);
++            if (!name.startsWith("extmap-"_s))
++                return true;
++            const GValue* uri = GST_VALUE_HOLDS_ARRAY(value) ? gst_value_array_get_value(value, 1) : value;
++            if (!uri || !G_VALUE_HOLDS_STRING(uri) || StringView::fromLatin1(g_value_get_string(uri)) != midURI)
++                return true;
++            identifier = WTF::parseInteger<unsigned>(name.substring(7)).value_or(identifier);
++            return false;
++        });
++    }
++
+     GST_DEBUG_OBJECT(m_bin.get(), "Adding mid extension for mid %s", mid.ascii().data());
+     m_midExtension = adoptGRef(gst_rtp_header_extension_create_from_uri(GST_RTP_HDREXT_BASE "sdes:mid"));
+-    gst_rtp_header_extension_set_id(m_midExtension.get(), totalExtensions + 1);
++    gst_rtp_header_extension_set_id(m_midExtension.get(), identifier);
+     GST_DEBUG_OBJECT(m_bin.get(), "Created mid extension %" GST_PTR_FORMAT, m_midExtension.get());
+     g_object_set(m_midExtension.get(), "mid", mid.utf8().data(), nullptr);
+     g_signal_emit_by_name(m_payloader.get(), "add-extension", m_midExtension.get());
+diff --git a/Source/WebCore/platform/mediastream/gstreamer/GStreamerRTPPacketizer.h b/Source/WebCore/platform/mediastream/gstreamer/GStreamerRTPPacketizer.h
+index 1207da73..4bf9b308 100644
+--- a/Source/WebCore/platform/mediastream/gstreamer/GStreamerRTPPacketizer.h
++++ b/Source/WebCore/platform/mediastream/gstreamer/GStreamerRTPPacketizer.h
+@@ -42,6 +42,8 @@ public:
+ 
+     void configureExtensions();
+     void ensureMidExtension(const String&);
++    // The encoded frames go through the sender's transform, if the page gives it one.
++    void setSender(GstWebRTCRTPSender*);
+ 
+     String rtpStreamId() const;
+     std::optional<int> payloadType() const;
+diff --git a/Source/WebCore/platform/mediastream/gstreamer/RealtimeOutgoingMediaSourceGStreamer.cpp b/Source/WebCore/platform/mediastream/gstreamer/RealtimeOutgoingMediaSourceGStreamer.cpp
+index 99473dc0..1ef74a38 100644
+--- a/Source/WebCore/platform/mediastream/gstreamer/RealtimeOutgoingMediaSourceGStreamer.cpp
++++ b/Source/WebCore/platform/mediastream/gstreamer/RealtimeOutgoingMediaSourceGStreamer.cpp
+@@ -123,6 +123,9 @@ GRefPtr<GstCaps> RealtimeOutgoingMediaSourceGStreamer::rtpCaps() const
+ 
+ void RealtimeOutgoingMediaSourceGStreamer::start()
+ {
++    if (!m_bin) // Torn down with its connection.
++        return;
++
+     if (!m_isStopped) {
+         GST_DEBUG_OBJECT(m_bin.get(), "Source already started");
+         return;
+@@ -276,6 +279,8 @@ void RealtimeOutgoingMediaSourceGStreamer::setSinkPad(GRefPtr<GstPad>&& pad)
+         source->codecPreferencesChanged();
+     }), this);
+     g_object_get(m_transceiver.get(), "sender", &m_sender.outPtr(), nullptr);
++    for (auto& packetizer : m_packetizers)
++        packetizer->setSender(m_sender.get());
+ 
+     checkMid();
+     g_signal_connect_swapped(m_transceiver.get(), "notify::mid", G_CALLBACK(+[](RealtimeOutgoingMediaSourceGStreamer* source) {
+@@ -291,10 +296,15 @@ void RealtimeOutgoingMediaSourceGStreamer::checkMid()
+     if (!mid)
+         return;
+ 
+-    if (equal(m_mid, mid.span()))
++    setMid(String(mid.span()));
++}
++
++void RealtimeOutgoingMediaSourceGStreamer::setMid(const String& mid)
++{
++    if (mid.isEmpty() || m_mid == mid)
+         return;
+ 
+-    m_mid = mid.span();
++    m_mid = mid;
+     for (auto& packetizer : m_packetizers)
+         packetizer->ensureMidExtension(m_mid);
+ 
+@@ -379,6 +389,9 @@ void RealtimeOutgoingMediaSourceGStreamer::codecPreferencesChanged()
+ 
+ void RealtimeOutgoingMediaSourceGStreamer::replaceTrack(const RefPtr<MediaStreamTrack>& newTrack)
+ {
++    if (!m_bin) // Torn down with its connection.
++        return;
++
+     if (m_track)
+         m_track->removeObserver(*this);
+ 
+@@ -512,6 +525,8 @@ bool RealtimeOutgoingMediaSourceGStreamer::linkPacketizer(RefPtr<GStreamerRTPPac
+         gst_bin_remove(GST_BIN_CAST(m_bin.get()), packetizerBin);
+         return false;
+     }
++    if (m_sender)
++        packetizer->setSender(m_sender.get());
+     m_packetizers.append(WTF::move(packetizer));
+     return true;
+ }
+@@ -644,6 +659,12 @@ bool RealtimeOutgoingMediaSourceGStreamer::configurePacketizers(GRefPtr<GstCaps>
+         gst_structure_set(structure, extensionIdentifier.ascii().data(), G_TYPE_STRING, GST_RTP_HDREXT_BASE "sdes:mid", nullptr);
+     }
+ 
++    // Known before these packetizers were made: checkMid() does not tell it again.
++    if (!m_mid.isEmpty()) {
++        for (auto& packetizer : m_packetizers)
++            packetizer->ensureMidExtension(m_mid);
++    }
++
+     GST_DEBUG_OBJECT(m_bin.get(), "Setting RTP funnel caps to %" GST_PTR_FORMAT, rtpCaps.get());
+     g_object_set(m_rtpCapsfilter.get(), "caps", rtpCaps.get(), nullptr);
+     return true;
+@@ -740,39 +761,47 @@ void RealtimeOutgoingMediaSourceGStreamer::stopUpdatingStats()
+ 
+ void RealtimeOutgoingMediaSourceGStreamer::teardown()
+ {
++    if (!m_bin)
++        return;
++
+     GST_DEBUG_OBJECT(m_bin.get(), "Tearing down");
+     if (m_transceiver)
+         g_signal_handlers_disconnect_by_data(m_transceiver.get(), this);
+ 
+-    stopOutgoingSource([&] {
+-        stopUpdatingStats();
++    if (m_track)
++        m_track->removeObserver(*this);
++    stopUpdatingStats();
+ 
+-        if (GST_IS_PAD(m_webrtcSinkPad.get())) {
+-            GRefPtr srcPad = adoptGRef(gst_element_get_static_pad(m_bin.get(), "src"));
+-            if (gst_pad_unlink(srcPad.get(), m_webrtcSinkPad.get())) {
+-                GST_DEBUG_OBJECT(m_bin.get(), "Removing webrtcbin pad %" GST_PTR_FORMAT, m_webrtcSinkPad.get());
+-                if (GRefPtr parent = adoptGRef(gst_pad_get_parent_element(m_webrtcSinkPad.get())))
+-                    gst_element_release_request_pad(parent.get(), m_webrtcSinkPad.get());
+-            }
++    // The pipeline is stopped already: an end-of-stream would never come through, and everything
++    // would stay as it is, with its transport (thread, sockets), for every connection closed.
++    if (GST_IS_PAD(m_webrtcSinkPad.get())) {
++        GRefPtr srcPad = adoptGRef(gst_element_get_static_pad(m_bin.get(), "src"));
++        if (gst_pad_unlink(srcPad.get(), m_webrtcSinkPad.get())) {
++            GST_DEBUG_OBJECT(m_bin.get(), "Removing webrtcbin pad %" GST_PTR_FORMAT, m_webrtcSinkPad.get());
++            if (GRefPtr parent = adoptGRef(gst_pad_get_parent_element(m_webrtcSinkPad.get())))
++                gst_element_release_request_pad(parent.get(), m_webrtcSinkPad.get());
+         }
++    }
+ 
+-        gstElementLockAndSetState(m_bin.get(), GST_STATE_NULL);
++    gstElementLockAndSetState(m_bin.get(), GST_STATE_NULL);
+ 
+-        if (GRefPtr pipeline = adoptGRef(gst_element_get_parent(m_bin.get())))
+-            gst_bin_remove(GST_BIN_CAST(pipeline.get()), m_bin.get());
++    if (GRefPtr pipeline = adoptGRef(gst_element_get_parent(m_bin.get())))
++        gst_bin_remove(GST_BIN_CAST(pipeline.get()), m_bin.get());
+ 
+-        m_packetizers.clear();
++    m_packetizers.clear();
+ 
+-        m_bin.clear();
+-        m_inputSelector.clear();
+-        m_tee.clear();
+-        m_rtpFunnel.clear();
+-        m_allowedCaps.clear();
+-        m_transceiver.clear();
+-        m_sender.clear();
+-        m_webrtcSinkPad.clear();
+-        m_parameters.reset();
+-    });
++    m_bin.clear();
++    m_outgoingSource.clear();
++    m_fallbackSource.clear();
++    m_inputSelector.clear();
++    m_tee.clear();
++    m_rtpFunnel.clear();
++    m_rtpCapsfilter.clear();
++    m_allowedCaps.clear();
++    m_transceiver.clear();
++    m_sender.clear();
++    m_webrtcSinkPad.clear();
++    m_parameters.reset();
+ }
+ 
+ RealtimeMediaSource::Type RealtimeOutgoingMediaSourceGStreamer::type() const
+diff --git a/Source/WebCore/platform/mediastream/gstreamer/RealtimeOutgoingMediaSourceGStreamer.h b/Source/WebCore/platform/mediastream/gstreamer/RealtimeOutgoingMediaSourceGStreamer.h
+index 73ef2cad..89c91ab6 100644
+--- a/Source/WebCore/platform/mediastream/gstreamer/RealtimeOutgoingMediaSourceGStreamer.h
++++ b/Source/WebCore/platform/mediastream/gstreamer/RealtimeOutgoingMediaSourceGStreamer.h
+@@ -54,6 +54,7 @@ public:
+     void link();
+     const GRefPtr<GstPad>& pad() const { return m_webrtcSinkPad; }
+     void setSinkPad(GRefPtr<GstPad>&&);
++    void setMid(const String&);
+ 
+     GRefPtr<GstWebRTCRTPSender> sender() const { return m_sender; }
+     GRefPtr<GstElement> bin() const { return m_bin; }
 diff --git a/Source/WebKit/NetworkProcess/soup/NetworkProcessSoup.cpp b/Source/WebKit/NetworkProcess/soup/NetworkProcessSoup.cpp
 index 00a23cd5..8d356288 100644
 --- a/Source/WebKit/NetworkProcess/soup/NetworkProcessSoup.cpp
@@ -3076,6 +4502,54 @@ index 9220be1e..22bc4fc7 100644
      WebProcess::singleton().parentProcessConnection()->send(Messages::AcceleratedBackingStore::DidCreateSHMBuffer(m_id, WTF::move(bitmapHandle)), m_surface->surfaceID());
  }
  
+diff --git a/Source/WebKit/WebProcess/WebPage/CoordinatedGraphics/NonCompositedFrameRenderer.cpp b/Source/WebKit/WebProcess/WebPage/CoordinatedGraphics/NonCompositedFrameRenderer.cpp
+index 73726e30..fc634716 100644
+--- a/Source/WebKit/WebProcess/WebPage/CoordinatedGraphics/NonCompositedFrameRenderer.cpp
++++ b/Source/WebKit/WebProcess/WebPage/CoordinatedGraphics/NonCompositedFrameRenderer.cpp
+@@ -177,6 +177,34 @@ bool NonCompositedFrameRenderer::canUpdateRendering() const
+     return !m_pendingNotifyFrame;
+ }
+ 
++#if ENABLE(DAMAGE_TRACKING)
++// The buffer to draw on is some frames old and its damage has what each of them changed, often
++// the same place: drawn once per rect, an area would be painted again for every buffer there is.
++// Two rects that overlap become one when that is no more to paint than the two.
++static Damage::Rects rectsToPaint(const Damage& damage)
++{
++    auto area = [](const IntRect& rect) { return static_cast<int64_t>(rect.width()) * rect.height(); };
++    auto rects = damage.rects();
++    for (size_t i = 0; i < rects.size();) {
++        bool united = false;
++        for (size_t j = i + 1; j < rects.size(); ++j) {
++            if (!rects[i].intersects(rects[j]))
++                continue;
++            auto both = unionRect(rects[i], rects[j]);
++            if (area(both) > area(rects[i]) + area(rects[j]))
++                continue;
++            rects[i] = both;
++            rects.removeAt(j);
++            united = true;
++            break;
++        }
++        // A bigger rect may now reach the ones before it.
++        i = united ? 0 : i + 1;
++    }
++    return rects;
++}
++#endif
++
+ void NonCompositedFrameRenderer::updateRendering()
+ {
+     invalidateRenderingUpdateRunLoopObserver();
+@@ -257,7 +285,7 @@ void NonCompositedFrameRenderer::updateRendering()
+                 clearPaint.setBlendMode(SkBlendMode::kSrc);
+             }
+ 
+-            for (const auto& rect : *renderTargetDamage) {
++            for (const auto& rect : rectsToPaint(*renderTargetDamage)) {
+                 auto scaledRect = rect;
+                 scaledRect.scale(1 / webPage->deviceScaleFactor());
+                 if (clearColor)
 diff --git a/Source/WebKit/WebProcess/WebPage/WebContextMenu.cpp b/Source/WebKit/WebProcess/WebPage/WebContextMenu.cpp
 index c8762591..11824806 100644
 --- a/Source/WebKit/WebProcess/WebPage/WebContextMenu.cpp
@@ -3422,1263 +4896,3 @@ index 0793c789..28132cd5 100644
  
      # FIXME: Remove once the strict-aliasing violations exposed by 315506@main are fixed.
      # Enabling strict aliasing (the compiler default at -O2) miscompiles type-punning code
-diff --git a/Source/WebCore/Modules/mediastream/gstreamer/GStreamerMediaEndpoint.cpp b/Source/WebCore/Modules/mediastream/gstreamer/GStreamerMediaEndpoint.cpp
-index f9dd520c..4b48e0d8 100644
---- a/Source/WebCore/Modules/mediastream/gstreamer/GStreamerMediaEndpoint.cpp
-+++ b/Source/WebCore/Modules/mediastream/gstreamer/GStreamerMediaEndpoint.cpp
-@@ -734,6 +734,9 @@ void GStreamerMediaEndpoint::linkOutgoingSources(GstSDPMessage* sdpMessage)
-                 auto sinkPad = requestPad(rtpCaps, source->mediaStreamID());
-                 source->setSinkPad(WTF::move(sinkPad));
-             }
-+            // Before its first packet, which would go without it: webrtcbin tells it later.
-+            if (auto mid = CStringView::unsafeFromUTF8(gst_sdp_media_get_attribute_val(media, "mid")))
-+                source->setMid(String(mid.span()));
- 
-             auto& sinkPad = source->pad();
-             if (gst_pad_is_linked(sinkPad.get())) [[unlikely]] {
-@@ -1228,7 +1231,11 @@ GRefPtr<GstPad> GStreamerMediaEndpoint::requestPad(const GRefPtr<GstCaps>& allow
- {
-     GST_DEBUG_OBJECT(m_pipeline.get(), "Requesting sink pad for %" GST_PTR_FORMAT " and mediaStreamID %s", allowedCaps.get(), mediaStreamID.ascii().data());
-     GRefPtr caps = adoptGRef(gst_caps_copy(allowedCaps.get()));
--    int availablePayloadType = pickAvailablePayloadType();
-+    Vector<int> takenPayloadTypes;
-+    for (unsigned index = 0; index < gst_caps_get_size(caps.get()); index++) {
-+        if (auto payloadType = gstStructureGet<int>(gst_caps_get_structure(caps.get(), index), "payload"_s))
-+            takenPayloadTypes.append(*payloadType);
-+    }
-     unsigned i = 0;
-     while (i < gst_caps_get_size(caps.get())) {
-         auto* structure = gst_caps_get_structure(caps.get(), i);
-@@ -1240,10 +1247,8 @@ GRefPtr<GstPad> GStreamerMediaEndpoint::requestPad(const GRefPtr<GstCaps>& allow
-         if (auto encodingName = gstStructureGetString(structure, "encoding-name"_s))
-             payloadType = payloadTypeForEncodingName(encodingName.span());
- 
--        if (!payloadType) {
--            if (availablePayloadType < 128)
--                payloadType = availablePayloadType++;
--        }
-+        if (!payloadType)
-+            payloadType = payloadTypeForCodec(structure, takenPayloadTypes);
-         if (!payloadType) {
-             GST_WARNING_OBJECT(m_pipeline.get(), "Payload type will not fit in SDP offer. Removing codec from preferences: %" GST_PTR_FORMAT, structure);
-             gst_caps_remove_structure(caps.get(), i);
-@@ -1697,37 +1702,85 @@ void GStreamerMediaEndpoint::removeRemoteStream(GstPad*)
-     notImplemented();
- }
- 
--struct PayloadTypeHolder {
--    int payloadType { 95 };
--};
--WEBKIT_DEFINE_ASYNC_DATA_STRUCT(PayloadTypeHolder);
--
--int GStreamerMediaEndpoint::pickAvailablePayloadType()
-+// The payload type of a codec in a new m-line: the one it has in the others (they are
-+// bundled, and a peer may take a second number of the same codec for another one), else one
-+// that no m-line uses. `taken`: those of the m-line being made.
-+std::optional<int> GStreamerMediaEndpoint::payloadTypeForCodec(const GstStructure* codec, Vector<int>& taken)
- {
--    auto holder = createPayloadTypeHolder();
--    GST_DEBUG_OBJECT(m_pipeline.get(), "Looking for unused payload type in transceivers");
-+    Vector<GRefPtr<GstCaps>> known;
-     forEachTransceiver(m_webrtcBin, [&](auto&& transceiver) -> bool {
-         GRefPtr<GstCaps> codecPreferences;
-         g_object_get(transceiver.get(), "codec-preferences", &codecPreferences.outPtr(), nullptr);
--        if (!codecPreferences)
--            return false;
-+        if (codecPreferences)
-+            known.append(WTF::move(codecPreferences));
-+        return false;
-+    });
- 
--        gst_caps_foreach(codecPreferences.get(), reinterpret_cast<GstCapsForeachFunc>(+[](GstCapsFeatures*, GstStructure* structure, gpointer data) -> gboolean {
--            auto payloadType = gstStructureGet<int>(structure, "payload"_s);
--            if (!payloadType)
--                return TRUE;
-+    auto findKnown = [&](NOESCAPE const auto& matches) -> std::optional<int> {
-+        for (auto& caps : known) {
-+            for (unsigned i = 0; i < gst_caps_get_size(caps.get()); i++) {
-+                auto* structure = gst_caps_get_structure(caps.get(), i);
-+                auto payloadType = gstStructureGet<int>(structure, "payload"_s);
-+                if (payloadType && matches(structure, *payloadType))
-+                    return payloadType;
-+            }
-+        }
-+        return { };
-+    };
- 
--            auto* holder = reinterpret_cast<PayloadTypeHolder*>(data);
--            holder->payloadType = std::max(holder->payloadType, *payloadType);
--            return TRUE;
--        }), holder);
--        return false;
-+    auto payloadType = findKnown([&](auto* structure, int value) {
-+        return !taken.contains(value) && isSameRtpCodec(structure, codec);
-     });
- 
--    int payloadType = holder->payloadType;
--    destroyPayloadTypeHolder(holder);
--    payloadType++;
--    GST_DEBUG_OBJECT(m_pipeline.get(), "Next available payload type is %d", payloadType);
-+    if (!payloadType && m_codecPayloadTypes) {
-+        for (unsigned i = 0; i < gst_caps_get_size(m_codecPayloadTypes.get()) && !payloadType; i++) {
-+            auto* structure = gst_caps_get_structure(m_codecPayloadTypes.get(), i);
-+            auto value = gstStructureGet<int>(structure, "payload"_s);
-+            if (!value || taken.contains(*value) || !isSameRtpCodec(structure, codec))
-+                continue;
-+            // The peer may have given it to something else since.
-+            if (!findKnown([&](auto*, int other) { return other == *value; }))
-+                payloadType = value;
-+        }
-+    }
-+
-+    if (!payloadType) {
-+        // The descriptions have some that no transceiver tells: the retransmissions' (RTX).
-+        Vector<int> described;
-+        for (auto property : { "current-local-description"_s, "pending-local-description"_s, "current-remote-description"_s, "pending-remote-description"_s }) {
-+            GUniqueOutPtr<GstWebRTCSessionDescription> description;
-+            g_object_get(m_webrtcBin.get(), property.characters(), &description.outPtr(), nullptr);
-+            if (!description)
-+                continue;
-+            for (unsigned i = 0; i < gst_sdp_message_medias_len(description->sdp); i++) {
-+                const auto* media = gst_sdp_message_get_media(description->sdp, i);
-+                for (unsigned j = 0; j < gst_sdp_media_formats_len(media); j++) {
-+                    if (auto value = parseInteger<int>(unsafeSpan(gst_sdp_media_get_format(media, j))))
-+                        described.append(*value);
-+                }
-+            }
-+        }
-+        payloadType = firstFreePayloadType([&](int value) {
-+            if (taken.contains(value) || described.contains(value))
-+                return true;
-+            for (unsigned i = 0; m_codecPayloadTypes && i < gst_caps_get_size(m_codecPayloadTypes.get()); i++) {
-+                if (gstStructureGet<int>(gst_caps_get_structure(m_codecPayloadTypes.get(), i), "payload"_s) == value)
-+                    return true;
-+            }
-+            return !!findKnown([&](auto*, int other) { return other == value; });
-+        });
-+        if (!payloadType)
-+            return { };
-+
-+        if (!m_codecPayloadTypes)
-+            m_codecPayloadTypes = adoptGRef(gst_caps_new_empty());
-+        auto* structure = gst_structure_copy(codec);
-+        gst_structure_set(structure, "payload", G_TYPE_INT, *payloadType, nullptr);
-+        gst_caps_append_structure(m_codecPayloadTypes.get(), structure);
-+    }
-+
-+    GST_DEBUG_OBJECT(m_pipeline.get(), "Payload type %d for %" GST_PTR_FORMAT, *payloadType, codec);
-+    taken.append(*payloadType);
-     return payloadType;
- }
- 
-@@ -1826,12 +1879,14 @@ ExceptionOr<GStreamerMediaEndpoint::Backends> GStreamerMediaEndpoint::createTran
-         source->setRtpHeaderExtensionMapping(rtpHeaderExtensionMapping);
-     }, [](std::nullptr_t&) { });
- 
--    int payloadType = pickAvailablePayloadType();
-+    Vector<int> takenPayloadTypes;
-     auto msid = msidBuilder.toString();
-     bool msidSet = false;
--    auto caps = capsFromRtpCapabilities(m_rtpHeaderExtensions, { .codecs = codecs, .headerExtensions = rtpExtensions }, [&payloadType, &msid, &msidSet](GstStructure* structure) {
--        if (!gst_structure_has_field(structure, "payload"))
--            gst_structure_set(structure, "payload", G_TYPE_INT, payloadType++, nullptr);
-+    auto caps = capsFromRtpCapabilities(m_rtpHeaderExtensions, { .codecs = codecs, .headerExtensions = rtpExtensions }, [this, &takenPayloadTypes, &msid, &msidSet](GstStructure* structure) {
-+        if (!gst_structure_has_field(structure, "payload")) {
-+            if (auto payloadType = payloadTypeForCodec(structure, takenPayloadTypes))
-+                gst_structure_set(structure, "payload", G_TYPE_INT, *payloadType, nullptr);
-+        }
-         if (msidSet)
-             return;
-         if (msid.isEmpty())
-@@ -2013,6 +2068,51 @@ GStreamerRtpSenderBackend::Source GStreamerMediaEndpoint::createSourceForTrack(M
-     return RealtimeOutgoingVideoSourceGStreamer::create(m_ssrcGenerator, track.mediaStreamId(), track);
- }
- 
-+// The source of a track given to a sender that had none (replaceTrack). It is linked with the
-+// next local description, as those of addTrack; at once if the sender's m-line sends already.
-+GStreamerRtpSenderBackend::Source GStreamerMediaEndpoint::addSourceForSender(GStreamerRtpSenderBackend& sender, MediaStreamTrack& track, GUniquePtr<GstStructure>&& parameters)
-+{
-+    auto transceiverBackend = transceiverBackendFromSender(sender);
-+    if (!transceiverBackend)
-+        return nullptr;
-+
-+    GST_DEBUG_OBJECT(m_pipeline.get(), "Adding an outgoing source for track %s, given to a sender without one", track.id().utf8().data());
-+    auto source = createSourceForTrack(track);
-+    RefPtr<RealtimeOutgoingMediaSourceGStreamer> mediaSource;
-+    switchOn(source, [&](Ref<RealtimeOutgoingAudioSourceGStreamer>& source) {
-+        mediaSource = source.ptr();
-+    }, [&](Ref<RealtimeOutgoingVideoSourceGStreamer>& source) {
-+        mediaSource = source.ptr();
-+    }, [](std::nullptr_t&) { });
-+    if (!mediaSource)
-+        return nullptr;
-+    if (mediaSource->mediaStreamID().isEmpty())
-+        mediaSource->setMediaStreamID("-"_s);
-+    mediaSource->setRtpHeaderExtensionMapping(RTPHeaderExtensionMapping { m_rtpHeaderExtensions });
-+    configureSource(*mediaSource, WTF::move(parameters));
-+
-+    // The track's name in the m-line: its source is found again by it.
-+    auto* transceiver = transceiverBackend->rtcTransceiver();
-+    GRefPtr<GstCaps> caps;
-+    GstWebRTCRTPTransceiverDirection currentDirection;
-+    g_object_get(transceiver, "codec-preferences", &caps.outPtr(), "current-direction", &currentDirection, nullptr);
-+    if (caps && !gst_caps_is_empty(caps.get()) && !gst_caps_is_any(caps.get())) {
-+        GRefPtr newCaps = adoptGRef(gst_caps_copy(caps.get()));
-+        auto msid = makeString(mediaSource->mediaStreamID(), ' ', track.id());
-+        gst_structure_set(gst_caps_get_structure(newCaps.get(), 0), "a-msid", G_TYPE_STRING, msid.utf8().data(), nullptr);
-+        g_object_set(transceiver, "codec-preferences", newCaps.get(), nullptr);
-+    }
-+
-+    m_unlinkedOutgoingSources.append(mediaSource);
-+    if (currentDirection == GST_WEBRTC_RTP_TRANSCEIVER_DIRECTION_SENDRECV || currentDirection == GST_WEBRTC_RTP_TRANSCEIVER_DIRECTION_SENDONLY) {
-+        GUniqueOutPtr<GstWebRTCSessionDescription> description;
-+        g_object_get(m_webrtcBin.get(), "current-local-description", &description.outPtr(), nullptr);
-+        if (description)
-+            linkOutgoingSources(description->sdp);
-+    }
-+    return source;
-+}
-+
- ExceptionOr<GStreamerMediaEndpoint::Backends> GStreamerMediaEndpoint::addTransceiver(MediaStreamTrack& track, const RTCRtpTransceiverInit& init, PeerConnectionBackend::IgnoreNegotiationNeededFlag ignoreNegotiationNeededFlag)
- {
-     auto direction = convertEnumerationToString(init.direction);
-diff --git a/Source/WebCore/Modules/mediastream/gstreamer/GStreamerMediaEndpoint.h b/Source/WebCore/Modules/mediastream/gstreamer/GStreamerMediaEndpoint.h
-index fd4bed8b..ad091a41 100644
---- a/Source/WebCore/Modules/mediastream/gstreamer/GStreamerMediaEndpoint.h
-+++ b/Source/WebCore/Modules/mediastream/gstreamer/GStreamerMediaEndpoint.h
-@@ -127,6 +127,7 @@ public:
-     void onNegotiationNeeded();
- 
-     void trackWasReplaced(const String& previousId, const String& newId);
-+    GStreamerRtpSenderBackend::Source addSourceForSender(GStreamerRtpSenderBackend&, MediaStreamTrack&, GUniquePtr<GstStructure>&& parameters);
- 
- protected:
- #if !RELEASE_LOG_DISABLED
-@@ -164,7 +165,9 @@ private:
-     void connectPad(GstPad*);
-     void removeRemoteStream(GstPad*);
- 
--    int pickAvailablePayloadType();
-+    std::optional<int> payloadTypeForCodec(const GstStructure*, Vector<int>& taken);
-+    // The payload types given to our codecs: the same codec keeps its own in every m-line.
-+    GRefPtr<GstCaps> m_codecPayloadTypes;
- 
-     ExceptionOr<Backends> createTransceiverBackends(const String& kind, const RTCRtpTransceiverInit&, GStreamerRtpSenderBackend::Source&&, PeerConnectionBackend::IgnoreNegotiationNeededFlag);
- 
-diff --git a/Source/WebCore/Modules/mediastream/gstreamer/GStreamerPeerConnectionBackend.cpp b/Source/WebCore/Modules/mediastream/gstreamer/GStreamerPeerConnectionBackend.cpp
-index 0f678f79..72862224 100644
---- a/Source/WebCore/Modules/mediastream/gstreamer/GStreamerPeerConnectionBackend.cpp
-+++ b/Source/WebCore/Modules/mediastream/gstreamer/GStreamerPeerConnectionBackend.cpp
-@@ -494,6 +494,21 @@ void GStreamerPeerConnectionBackend::trackWasReplaced(const String& previousId,
-     m_endpoint->trackWasReplaced(previousId, newId);
- }
- 
-+GStreamerRtpSenderBackend::Source GStreamerPeerConnectionBackend::addSourceForSender(GStreamerRtpSenderBackend& sender, MediaStreamTrack& track, GUniquePtr<GstStructure>&& parameters)
-+{
-+    return m_endpoint->addSourceForSender(sender, track, WTF::move(parameters));
-+}
-+
-+bool GStreamerPeerConnectionBackend::isVideoSender(GStreamerRtpSenderBackend& sender)
-+{
-+    auto transceiver = m_endpoint->transceiverBackendFromSender(sender);
-+    if (!transceiver)
-+        return false;
-+    GstWebRTCKind kind = GST_WEBRTC_KIND_UNKNOWN;
-+    g_object_get(transceiver->rtcTransceiver(), "kind", &kind, nullptr);
-+    return kind == GST_WEBRTC_KIND_VIDEO;
-+}
-+
- void GStreamerPeerConnectionBackend::tearDown()
- {
-     for (auto& transceiver : connection().currentTransceivers()) {
-diff --git a/Source/WebCore/Modules/mediastream/gstreamer/GStreamerPeerConnectionBackend.h b/Source/WebCore/Modules/mediastream/gstreamer/GStreamerPeerConnectionBackend.h
-index d8ceab40..a7da477b 100644
---- a/Source/WebCore/Modules/mediastream/gstreamer/GStreamerPeerConnectionBackend.h
-+++ b/Source/WebCore/Modules/mediastream/gstreamer/GStreamerPeerConnectionBackend.h
-@@ -118,6 +118,8 @@ private:
-     bool isReconfiguring() const { return m_isReconfiguring; }
- 
-     void trackWasReplaced(const String& previousId, const String& newId);
-+    GStreamerRtpSenderBackend::Source addSourceForSender(GStreamerRtpSenderBackend&, MediaStreamTrack&, GUniquePtr<GstStructure>&& parameters);
-+    bool isVideoSender(GStreamerRtpSenderBackend&);
- 
-     void tearDown();
- 
-diff --git a/Source/WebCore/Modules/mediastream/gstreamer/GStreamerRtpReceiverBackend.cpp b/Source/WebCore/Modules/mediastream/gstreamer/GStreamerRtpReceiverBackend.cpp
-index bd263d90..645c51a3 100644
---- a/Source/WebCore/Modules/mediastream/gstreamer/GStreamerRtpReceiverBackend.cpp
-+++ b/Source/WebCore/Modules/mediastream/gstreamer/GStreamerRtpReceiverBackend.cpp
-@@ -140,7 +140,9 @@ Ref<RealtimeMediaSource> GStreamerRtpReceiverBackend::createSource(const String&
- 
- Ref<RTCRtpTransformBackend> GStreamerRtpReceiverBackend::rtcRtpTransformBackend()
- {
--    return GStreamerRtpReceiverTransformBackend::create(m_rtcReceiver);
-+    GstWebRTCKind kind = GST_WEBRTC_KIND_UNKNOWN;
-+    g_object_get(m_rtcTransceiver.get(), "kind", &kind, nullptr);
-+    return GStreamerRtpReceiverTransformBackend::create(m_rtcReceiver, kind == GST_WEBRTC_KIND_VIDEO ? RTCRtpTransformBackend::MediaType::Video : RTCRtpTransformBackend::MediaType::Audio);
- }
- 
- std::unique_ptr<RTCDtlsTransportBackend> GStreamerRtpReceiverBackend::dtlsTransportBackend()
-diff --git a/Source/WebCore/Modules/mediastream/gstreamer/GStreamerRtpReceiverTransformBackend.cpp b/Source/WebCore/Modules/mediastream/gstreamer/GStreamerRtpReceiverTransformBackend.cpp
-index 6e4f1e5b..bfcb02e4 100644
---- a/Source/WebCore/Modules/mediastream/gstreamer/GStreamerRtpReceiverTransformBackend.cpp
-+++ b/Source/WebCore/Modules/mediastream/gstreamer/GStreamerRtpReceiverTransformBackend.cpp
-@@ -22,37 +22,16 @@
- 
- #if ENABLE(WEB_RTC) && USE(GSTREAMER_WEBRTC)
- 
--#include "NotImplemented.h"
- 
- namespace WebCore {
- 
--static inline GStreamerRtpReceiverTransformBackend::MediaType mediaTypeFromReceiver(GstWebRTCRTPReceiver*)
--{
--    notImplemented();
--    return RTCRtpTransformBackend::MediaType::Video;
--}
--
--GStreamerRtpReceiverTransformBackend::GStreamerRtpReceiverTransformBackend(const GRefPtr<GstWebRTCRTPReceiver>& rtcReceiver)
--    : GStreamerRtpTransformBackend(mediaTypeFromReceiver(rtcReceiver.get()), Side::Receiver)
--    , m_rtcReceiver(rtcReceiver)
-+GStreamerRtpReceiverTransformBackend::GStreamerRtpReceiverTransformBackend(MediaType mediaType)
-+    : GStreamerRtpTransformBackend(mediaType, Side::Receiver)
- {
- }
- 
- GStreamerRtpReceiverTransformBackend::~GStreamerRtpReceiverTransformBackend() = default;
- 
--void GStreamerRtpReceiverTransformBackend::setTransformableFrameCallback(Callback&& callback)
--{
--    setInputCallback(WTF::move(callback));
--    notImplemented();
--}
--
--bool GStreamerRtpReceiverTransformBackend::requestKeyFrame(const String&)
--{
--    ASSERT(mediaType() == MediaType::Video);
--    notImplemented();
--    return true;
--}
--
- } // namespace WebCore
- 
- #endif // ENABLE(WEB_RTC) && USE(GSTREAMER_WEBRTC)
-diff --git a/Source/WebCore/Modules/mediastream/gstreamer/GStreamerRtpReceiverTransformBackend.h b/Source/WebCore/Modules/mediastream/gstreamer/GStreamerRtpReceiverTransformBackend.h
-index f96503a7..60d5d5d4 100644
---- a/Source/WebCore/Modules/mediastream/gstreamer/GStreamerRtpReceiverTransformBackend.h
-+++ b/Source/WebCore/Modules/mediastream/gstreamer/GStreamerRtpReceiverTransformBackend.h
-@@ -30,17 +30,16 @@ namespace WebCore {
- 
- class GStreamerRtpReceiverTransformBackend final : public GStreamerRtpTransformBackend {
- public:
--    static Ref<GStreamerRtpReceiverTransformBackend> create(const GRefPtr<GstWebRTCRTPReceiver>& receiver) { return adoptRef(*new GStreamerRtpReceiverTransformBackend(receiver)); }
-+    static Ref<GStreamerRtpReceiverTransformBackend> create(const GRefPtr<GstWebRTCRTPReceiver>& receiver, MediaType mediaType)
-+    {
-+        Ref backend = adoptRef(*new GStreamerRtpReceiverTransformBackend(mediaType));
-+        backend->attachTo(G_OBJECT(receiver.get()));
-+        return backend;
-+    }
-     ~GStreamerRtpReceiverTransformBackend();
- 
- private:
--    explicit GStreamerRtpReceiverTransformBackend(const GRefPtr<GstWebRTCRTPReceiver>&);
--
--    // RTCRtpTransformBackend
--    void setTransformableFrameCallback(Callback&&) final;
--    bool requestKeyFrame(const String&) final;
--
--    GRefPtr<GstWebRTCRTPReceiver> m_rtcReceiver;
-+    explicit GStreamerRtpReceiverTransformBackend(MediaType);
- };
- 
- } // namespace WebCore
-diff --git a/Source/WebCore/Modules/mediastream/gstreamer/GStreamerRtpSenderBackend.cpp b/Source/WebCore/Modules/mediastream/gstreamer/GStreamerRtpSenderBackend.cpp
-index 7de865f8..e2efb272 100644
---- a/Source/WebCore/Modules/mediastream/gstreamer/GStreamerRtpSenderBackend.cpp
-+++ b/Source/WebCore/Modules/mediastream/gstreamer/GStreamerRtpSenderBackend.cpp
-@@ -171,6 +171,13 @@ bool GStreamerRtpSenderBackend::replaceTrack(RTCRtpSender& sender, MediaStreamTr
-         GST_DEBUG_OBJECT(m_rtcSender.get(), "No outgoing source yet");
-     });
- 
-+    // A transceiver made to receive only has no source: with a track it needs one, or the
-+    // track is never sent once the direction changes.
-+    if (newTrack && !hasSource()) {
-+        m_source = peerConnectionBackend->addSourceForSender(*this, *newTrack, GUniquePtr<GstStructure>(m_initData ? gst_structure_copy(m_initData.get()) : nullptr));
-+        return true;
-+    }
-+
-     peerConnectionBackend->trackWasReplaced(previousTrackId, newTrack ? newTrack->id() : emptyString());
-     return true;
- }
-@@ -294,7 +301,9 @@ std::unique_ptr<RTCDTMFSenderBackend> GStreamerRtpSenderBackend::createDTMFBacke
- 
- Ref<RTCRtpTransformBackend> GStreamerRtpSenderBackend::rtcRtpTransformBackend()
- {
--    return GStreamerRtpSenderTransformBackend::create(m_rtcSender);
-+    RefPtr peerConnectionBackend = m_peerConnectionBackend.get();
-+    bool isVideo = peerConnectionBackend && peerConnectionBackend->isVideoSender(*this);
-+    return GStreamerRtpSenderTransformBackend::create(m_rtcSender, isVideo ? RTCRtpTransformBackend::MediaType::Video : RTCRtpTransformBackend::MediaType::Audio);
- }
- 
- void GStreamerRtpSenderBackend::setMediaStreamIds(const FixedVector<String>&)
-diff --git a/Source/WebCore/Modules/mediastream/gstreamer/GStreamerRtpSenderTransformBackend.cpp b/Source/WebCore/Modules/mediastream/gstreamer/GStreamerRtpSenderTransformBackend.cpp
-index eed2fca5..2caa4fc3 100644
---- a/Source/WebCore/Modules/mediastream/gstreamer/GStreamerRtpSenderTransformBackend.cpp
-+++ b/Source/WebCore/Modules/mediastream/gstreamer/GStreamerRtpSenderTransformBackend.cpp
-@@ -23,40 +23,19 @@
- #if ENABLE(WEB_RTC) && USE(GSTREAMER_WEBRTC)
- 
- #include "ContextDestructionObserverInlines.h"
--#include "NotImplemented.h"
- #include <wtf/TZoneMallocInlines.h>
- 
- namespace WebCore {
- 
- WTF_MAKE_TZONE_ALLOCATED_IMPL(GStreamerRtpSenderTransformBackend);
- 
--static inline GStreamerRtpSenderTransformBackend::MediaType mediaTypeFromSender(GstWebRTCRTPSender*)
--{
--    notImplemented();
--    return RTCRtpTransformBackend::MediaType::Video;
--}
--
--GStreamerRtpSenderTransformBackend::GStreamerRtpSenderTransformBackend(const GRefPtr<GstWebRTCRTPSender>& rtcSender)
--    : GStreamerRtpTransformBackend(mediaTypeFromSender(rtcSender.get()), Side::Sender)
--    , m_rtcSender(rtcSender)
-+GStreamerRtpSenderTransformBackend::GStreamerRtpSenderTransformBackend(MediaType mediaType)
-+    : GStreamerRtpTransformBackend(mediaType, Side::Sender)
- {
- }
- 
- GStreamerRtpSenderTransformBackend::~GStreamerRtpSenderTransformBackend() = default;
- 
--void GStreamerRtpSenderTransformBackend::setTransformableFrameCallback(Callback&& callback)
--{
--    setInputCallback(WTF::move(callback));
--    notImplemented();
--}
--
--bool GStreamerRtpSenderTransformBackend::requestKeyFrame(const String&)
--{
--    ASSERT(mediaType() == MediaType::Video);
--    notImplemented();
--    return true;
--}
--
- } // namespace WebCore
- 
- #endif // ENABLE(WEB_RTC) && USE(GSTREAMER_WEBRTC)
-diff --git a/Source/WebCore/Modules/mediastream/gstreamer/GStreamerRtpSenderTransformBackend.h b/Source/WebCore/Modules/mediastream/gstreamer/GStreamerRtpSenderTransformBackend.h
-index 9df4f16f..66dd6c3b 100644
---- a/Source/WebCore/Modules/mediastream/gstreamer/GStreamerRtpSenderTransformBackend.h
-+++ b/Source/WebCore/Modules/mediastream/gstreamer/GStreamerRtpSenderTransformBackend.h
-@@ -34,17 +34,16 @@ class GStreamerSenderTransformer;
- class GStreamerRtpSenderTransformBackend final : public GStreamerRtpTransformBackend {
-     WTF_MAKE_TZONE_ALLOCATED(GStreamerRtpSenderTransformBackend);
- public:
--    static Ref<GStreamerRtpSenderTransformBackend> create(const GRefPtr<GstWebRTCRTPSender>& sender) { return adoptRef(*new GStreamerRtpSenderTransformBackend(sender)); }
-+    static Ref<GStreamerRtpSenderTransformBackend> create(const GRefPtr<GstWebRTCRTPSender>& sender, MediaType mediaType)
-+    {
-+        Ref backend = adoptRef(*new GStreamerRtpSenderTransformBackend(mediaType));
-+        backend->attachTo(G_OBJECT(sender.get()));
-+        return backend;
-+    }
-     ~GStreamerRtpSenderTransformBackend();
- 
- private:
--    explicit GStreamerRtpSenderTransformBackend(const GRefPtr<GstWebRTCRTPSender>&);
--
--    // RTCRtpTransformBackend
--    void setTransformableFrameCallback(Callback&&) final;
--    bool requestKeyFrame(const String&) final;
--
--    GRefPtr<GstWebRTCRTPSender> m_rtcSender;
-+    explicit GStreamerRtpSenderTransformBackend(MediaType);
- };
- 
- } // namespace WebCore
-diff --git a/Source/WebCore/Modules/mediastream/gstreamer/GStreamerRtpTransceiverBackend.cpp b/Source/WebCore/Modules/mediastream/gstreamer/GStreamerRtpTransceiverBackend.cpp
-index 538d1f73..bb827c7f 100644
---- a/Source/WebCore/Modules/mediastream/gstreamer/GStreamerRtpTransceiverBackend.cpp
-+++ b/Source/WebCore/Modules/mediastream/gstreamer/GStreamerRtpTransceiverBackend.cpp
-@@ -120,7 +120,7 @@ bool GStreamerRtpTransceiverBackend::stopped() const
-     return m_isStopped;
- }
- 
--[[nodiscard]] static inline ExceptionOr<GRefPtr<GstCaps>> toRtpCodecCapability(const RTCRtpCodec& codec, int& dynamicPayloadType, const String& msid)
-+[[nodiscard]] static inline ExceptionOr<GRefPtr<GstCaps>> toRtpCodecCapability(const RTCRtpCodec& codec, const GstCaps* currentCaps, Vector<int>& taken, const String& msid)
- {
-     if (!codec.mimeType.startsWith("video/"_s) && !codec.mimeType.startsWith("audio/"_s))
-         return Exception { ExceptionCode::InvalidModificationError, "RTCRtpCodec bad mimeType"_s };
-@@ -129,8 +129,7 @@ bool GStreamerRtpTransceiverBackend::stopped() const
-     const auto mediaType = components[0];
-     const auto codecName = components[1];
- 
--    int payloadType = payloadTypeForEncodingName(codecName).value_or(dynamicPayloadType++);
--    GRefPtr caps = adoptGRef(gst_caps_new_simple("application/x-rtp", "media", G_TYPE_STRING, mediaType.ascii().data(), "encoding-name", G_TYPE_STRING, codecName.ascii().data(), "clock-rate", G_TYPE_INT, codec.clockRate, "payload", G_TYPE_INT, payloadType, nullptr));
-+    GRefPtr caps = adoptGRef(gst_caps_new_simple("application/x-rtp", "media", G_TYPE_STRING, mediaType.ascii().data(), "encoding-name", G_TYPE_STRING, codecName.ascii().data(), "clock-rate", G_TYPE_INT, codec.clockRate, nullptr));
-     if (codec.channels)
-         gst_caps_set_simple(caps.get(), "channels", G_TYPE_INT, *codec.channels, nullptr);
- 
-@@ -149,6 +148,30 @@ bool GStreamerRtpTransceiverBackend::stopped() const
-         }
-     }
- 
-+    // In another order, the codecs keep the payload types they had.
-+    auto payloadType = payloadTypeForEncodingName(codecName);
-+    auto* structure = gst_caps_get_structure(caps.get(), 0);
-+    unsigned currentSize = currentCaps ? gst_caps_get_size(currentCaps) : 0;
-+    for (unsigned i = 0; i < currentSize && !payloadType; i++) {
-+        auto* current = gst_caps_get_structure(currentCaps, i);
-+        auto value = gstStructureGet<int>(current, "payload"_s);
-+        if (value && !taken.contains(*value) && isSameRtpCodec(current, structure))
-+            payloadType = value;
-+    }
-+    if (!payloadType) {
-+        payloadType = firstFreePayloadType([&](int value) {
-+            for (unsigned i = 0; i < currentSize; i++) {
-+                if (gstStructureGet<int>(gst_caps_get_structure(currentCaps, i), "payload"_s) == value)
-+                    return true;
-+            }
-+            return taken.contains(value);
-+        });
-+    }
-+    if (!payloadType)
-+        return Exception { ExceptionCode::InvalidModificationError, "Too many codecs"_s };
-+    taken.append(*payloadType);
-+    gst_caps_set_simple(caps.get(), "payload", G_TYPE_INT, *payloadType, nullptr);
-+
-     if (!msid.isEmpty())
-         gst_caps_set_simple(caps.get(), "a-msid", G_TYPE_STRING, msid.ascii().data(), nullptr);
- 
-@@ -179,9 +202,9 @@ ExceptionOr<void> GStreamerRtpTransceiverBackend::setCodecPreferences(const Vect
-     }
- 
-     GRefPtr gstCodecs = adoptGRef(gst_caps_new_empty());
--    int dynamicPayloadType = 96;
-+    Vector<int> takenPayloadTypes;
-     for (auto& codec : codecs) {
--        auto result = toRtpCodecCapability(codec, dynamicPayloadType, msid);
-+        auto result = toRtpCodecCapability(codec, currentCaps.get(), takenPayloadTypes, msid);
-         if (result.hasException())
-             return result.releaseException();
- 
-diff --git a/Source/WebCore/Modules/mediastream/gstreamer/GStreamerRtpTransformBackend.cpp b/Source/WebCore/Modules/mediastream/gstreamer/GStreamerRtpTransformBackend.cpp
-index 2ec70d5b..463bca49 100644
---- a/Source/WebCore/Modules/mediastream/gstreamer/GStreamerRtpTransformBackend.cpp
-+++ b/Source/WebCore/Modules/mediastream/gstreamer/GStreamerRtpTransformBackend.cpp
-@@ -22,26 +22,242 @@
- 
- #if ENABLE(WEB_RTC) && USE(GSTREAMER_WEBRTC)
- 
--#include "NotImplemented.h"
-+#include "RTCRtpTransformableFrame.h"
-+#include <gst/video/video.h>
-+#include <wtf/text/MakeString.h>
-+
-+GST_DEBUG_CATEGORY_STATIC(webkit_webrtc_rtp_transform_debug);
-+#define GST_CAT_DEFAULT webkit_webrtc_rtp_transform_debug
- 
- namespace WebCore {
- 
-+static constexpr auto backendKey = "webkit-rtp-transform-backend"_s;
-+
-+// On a buffer that comes from the transform: the probe lets it through.
-+static GQuark transformedQuark()
-+{
-+    static GQuark quark = g_quark_from_static_string("webkit-rtp-transformed");
-+    return quark;
-+}
-+
-+class GStreamerRtpTransformableFrame final : public RTCRtpTransformableFrame {
-+public:
-+    static Ref<GStreamerRtpTransformableFrame> create(GRefPtr<GstPad>&& pad, GRefPtr<GstBuffer>&& buffer, const GStreamerRtpTransformBackend::Stream& stream)
-+    {
-+        Vector<uint8_t> data(gst_buffer_get_size(buffer.get()));
-+        gst_buffer_extract(buffer.get(), 0, data.mutableSpan().data(), data.size());
-+        return adoptRef(*new GStreamerRtpTransformableFrame(WTF::move(pad), WTF::move(buffer), WTF::move(data), stream));
-+    }
-+
-+    GstPad* pad() const { return m_pad.get(); }
-+
-+    GRefPtr<GstBuffer> takeBuffer()
-+    {
-+        if (!m_buffer || m_data.isEmpty())
-+            return nullptr;
-+        GRefPtr buffer = adoptGRef(gst_buffer_new_allocate(nullptr, m_data.size(), nullptr));
-+        gst_buffer_fill(buffer.get(), 0, m_data.span().data(), m_data.size());
-+        gst_buffer_copy_into(buffer.get(), m_buffer.get(), GST_BUFFER_COPY_METADATA, 0, -1);
-+        gst_mini_object_set_qdata(GST_MINI_OBJECT_CAST(buffer.get()), transformedQuark(), GINT_TO_POINTER(1), nullptr);
-+        m_buffer = nullptr;
-+        return buffer;
-+    }
-+
-+private:
-+    GStreamerRtpTransformableFrame(GRefPtr<GstPad>&& pad, GRefPtr<GstBuffer>&& buffer, Vector<uint8_t>&& data, const GStreamerRtpTransformBackend::Stream& stream)
-+        : m_pad(WTF::move(pad))
-+        , m_buffer(WTF::move(buffer))
-+        , m_data(WTF::move(data))
-+        , m_stream({ stream.isVideo, stream.ssrc, stream.payloadType, stream.clockRate, stream.mimeType.isolatedCopy() })
-+        , m_isKeyFrame(!GST_BUFFER_FLAG_IS_SET(m_buffer.get(), GST_BUFFER_FLAG_DELTA_UNIT))
-+    {
-+        // The stream's clock from the buffer's time: the payloader adds its own offset later.
-+        if (GST_BUFFER_PTS_IS_VALID(m_buffer.get()) && m_stream.clockRate > 0)
-+            m_rtpTimestamp = static_cast<uint32_t>(gst_util_uint64_scale(GST_BUFFER_PTS(m_buffer.get()), m_stream.clockRate, GST_SECOND));
-+    }
-+
-+    std::span<const uint8_t> data() const final { return m_data.span(); }
-+    void setData(std::span<const uint8_t> data) final { m_data = Vector<uint8_t>(data); }
-+
-+    uint64_t timestamp() const final { return m_rtpTimestamp; }
-+    bool isKeyFrame() const final { return m_isKeyFrame; }
-+
-+    RTCEncodedAudioFrameMetadata audioMetadata() const final
-+    {
-+        if (m_audioMetadata)
-+            return *m_audioMetadata;
-+        RTCEncodedAudioFrameMetadata metadata;
-+        metadata.synchronizationSource = m_stream.ssrc;
-+        metadata.payloadType = static_cast<uint8_t>(m_stream.payloadType);
-+        metadata.contributingSources = Vector<uint32_t> { };
-+        metadata.rtpTimestamp = m_rtpTimestamp;
-+        metadata.mimeType = m_stream.mimeType;
-+        return metadata;
-+    }
-+
-+    RTCEncodedVideoFrameMetadata videoMetadata() const final
-+    {
-+        if (m_videoMetadata)
-+            return *m_videoMetadata;
-+        RTCEncodedVideoFrameMetadata metadata;
-+        metadata.synchronizationSource = m_stream.ssrc;
-+        metadata.payloadType = static_cast<uint8_t>(m_stream.payloadType);
-+        metadata.contributingSources = Vector<uint32_t> { };
-+        metadata.rtpTimestamp = m_rtpTimestamp;
-+        metadata.mimeType = m_stream.mimeType;
-+        return metadata;
-+    }
-+
-+    Ref<RTCRtpTransformableFrame> clone() final
-+    {
-+        Ref frame = adoptRef(*new GStreamerRtpTransformableFrame(GRefPtr(m_pad), GRefPtr(m_buffer), Vector<uint8_t>(m_data), m_stream, m_rtpTimestamp, m_isKeyFrame));
-+        frame->m_audioMetadata = m_audioMetadata;
-+        frame->m_videoMetadata = m_videoMetadata;
-+        return frame;
-+    }
-+
-+    GStreamerRtpTransformableFrame(GRefPtr<GstPad>&& pad, GRefPtr<GstBuffer>&& buffer, Vector<uint8_t>&& data, const GStreamerRtpTransformBackend::Stream& stream, uint32_t rtpTimestamp, bool isKeyFrame)
-+        : m_pad(WTF::move(pad))
-+        , m_buffer(WTF::move(buffer))
-+        , m_data(WTF::move(data))
-+        , m_stream({ stream.isVideo, stream.ssrc, stream.payloadType, stream.clockRate, stream.mimeType.isolatedCopy() })
-+        , m_rtpTimestamp(rtpTimestamp)
-+        , m_isKeyFrame(isKeyFrame)
-+    {
-+    }
-+
-+    void setOptions(const RTCEncodedAudioFrameMetadata& metadata) final { m_audioMetadata = metadata; }
-+    void setOptions(const RTCEncodedVideoFrameMetadata& metadata) final { m_videoMetadata = metadata; }
-+
-+    GRefPtr<GstPad> m_pad;
-+    GRefPtr<GstBuffer> m_buffer;
-+    Vector<uint8_t> m_data;
-+    GStreamerRtpTransformBackend::Stream m_stream;
-+    uint32_t m_rtpTimestamp { 0 };
-+    bool m_isKeyFrame { false };
-+    std::optional<RTCEncodedAudioFrameMetadata> m_audioMetadata;
-+    std::optional<RTCEncodedVideoFrameMetadata> m_videoMetadata;
-+};
-+
-+GStreamerRtpTransformBackend::GStreamerRtpTransformBackend(MediaType mediaType, Side side)
-+    : m_mediaType(mediaType)
-+    , m_side(side)
-+    , m_outputQueue(WorkQueue::create("RTP transform output"_s))
-+{
-+    static std::once_flag debugRegisteredFlag;
-+    std::call_once(debugRegisteredFlag, [] {
-+        GST_DEBUG_CATEGORY_INIT(webkit_webrtc_rtp_transform_debug, "webkitwebrtcrtptransform", 0, "WebKit WebRTC RTP transform");
-+    });
-+}
-+
-+void GStreamerRtpTransformBackend::attachTo(GObject* owner)
-+{
-+    ref();
-+    g_object_set_data_full(owner, backendKey.characters(), static_cast<GStreamerRtpTransformBackend*>(this), [](gpointer data) {
-+        static_cast<GStreamerRtpTransformBackend*>(data)->deref();
-+    });
-+}
-+
-+void GStreamerRtpTransformBackend::installProbe(GstPad* pad, GObject* owner, Stream&& stream)
-+{
-+    static constexpr auto probeKey = "webkit-rtp-transform-probe"_s;
-+    if (!pad || !owner || g_object_get_data(G_OBJECT(pad), probeKey.characters()))
-+        return;
-+    g_object_set_data(G_OBJECT(pad), probeKey.characters(), GINT_TO_POINTER(1));
-+
-+    struct ProbeData {
-+        GRefPtr<GObject> owner;
-+        Stream stream;
-+    };
-+    gst_pad_add_probe(pad, GST_PAD_PROBE_TYPE_BUFFER, [](GstPad* pad, GstPadProbeInfo* info, gpointer userData) -> GstPadProbeReturn {
-+        auto* buffer = GST_PAD_PROBE_INFO_BUFFER(info);
-+        if (gst_mini_object_get_qdata(GST_MINI_OBJECT_CAST(buffer), transformedQuark()))
-+            return GST_PAD_PROBE_OK;
-+        auto* data = static_cast<ProbeData*>(userData);
-+        auto* found = static_cast<GStreamerRtpTransformBackend*>(g_object_dup_data(data->owner.get(), backendKey.characters(), [](gpointer value, gpointer) -> gpointer {
-+            if (value)
-+                static_cast<GStreamerRtpTransformBackend*>(value)->ref();
-+            return value;
-+        }, nullptr));
-+        if (!found)
-+            return GST_PAD_PROBE_OK;
-+        Ref backend = adoptRef(*found);
-+        return backend->transform(pad, buffer, data->stream) ? GST_PAD_PROBE_DROP : GST_PAD_PROBE_OK;
-+    }, new ProbeData { GRefPtr<GObject>(owner), WTF::move(stream) }, [](gpointer data) {
-+        delete static_cast<ProbeData*>(data);
-+    });
-+}
-+
-+// Whether the frame is the transform's from now on.
-+bool GStreamerRtpTransformBackend::transform(GstPad* pad, GstBuffer* buffer, const Stream& stream)
-+{
-+    Locker locker { m_inputCallbackLock };
-+    if (m_isCleared)
-+        return false;
-+    // Not ready yet: nothing goes on as it is, the page may be about to encrypt it.
-+    if (!m_inputCallback)
-+        return true;
-+    if (m_pad.get() != pad)
-+        m_pad = pad;
-+    m_inputCallback(GStreamerRtpTransformableFrame::create(GRefPtr<GstPad>(pad), GRefPtr<GstBuffer>(buffer), stream));
-+    return true;
-+}
-+
- void GStreamerRtpTransformBackend::setInputCallback(Callback&& callback)
- {
-     Locker holdLock { m_inputCallbackLock };
-+    m_isCleared = !callback;
-+    if (m_isCleared)
-+        m_pad = nullptr;
-     m_inputCallback = WTF::move(callback);
- }
- 
-+void GStreamerRtpTransformBackend::setTransformableFrameCallback(Callback&& callback)
-+{
-+    setInputCallback(WTF::move(callback));
-+}
-+
- void GStreamerRtpTransformBackend::clearTransformableFrameCallback()
- {
-     setInputCallback({ });
- }
- 
--void GStreamerRtpTransformBackend::processTransformedFrame(RTCRtpTransformableFrame&)
-+void GStreamerRtpTransformBackend::processTransformedFrame(RTCRtpTransformableFrame& frame)
- {
--    notImplemented();
-+    auto& gstFrame = static_cast<GStreamerRtpTransformableFrame&>(frame);
-+    auto buffer = gstFrame.takeBuffer();
-+    if (!buffer)
-+        return;
-+
-+    // Not from here, the page's worker: what follows may wait (a stream not connected yet),
-+    // and every other stream's frames are the worker's too.
-+    static constexpr unsigned maxPendingFrames = 100;
-+    if (m_pendingFrames >= maxPendingFrames) {
-+        GST_WARNING_OBJECT(gstFrame.pad(), "The frames do not move on, one is dropped");
-+        return;
-+    }
-+    m_pendingFrames++;
-+    m_outputQueue->dispatch([protectedThis = Ref { *this }, pad = GRefPtr<GstPad>(gstFrame.pad()), buffer = WTF::move(buffer)]() mutable {
-+        // The encoder never sees this result: a stream that refuses its frames is silent, not wrong.
-+        auto result = gst_pad_push(pad.get(), buffer.leakRef());
-+        if (result != GST_FLOW_OK)
-+            GST_WARNING_OBJECT(pad.get(), "Frame refused: %s", gst_flow_get_name(result));
-+        protectedThis->m_pendingFrames--;
-+    });
- }
- 
-+bool GStreamerRtpTransformBackend::requestKeyFrame(const String&)
-+{
-+    GRefPtr<GstPad> pad;
-+    {
-+        Locker locker { m_inputCallbackLock };
-+        pad = m_pad;
-+    }
-+    return pad && gst_pad_send_event(pad.get(), gst_video_event_new_upstream_force_key_unit(GST_CLOCK_TIME_NONE, TRUE, 0));
-+}
-+
-+#undef GST_CAT_DEFAULT
-+
- } // namespace WebCore
- 
- #endif // ENABLE(WEB_RTC) && USE(GSTREAMER_WEBRTC)
-diff --git a/Source/WebCore/Modules/mediastream/gstreamer/GStreamerRtpTransformBackend.h b/Source/WebCore/Modules/mediastream/gstreamer/GStreamerRtpTransformBackend.h
-index 1de77175..6a1e8f64 100644
---- a/Source/WebCore/Modules/mediastream/gstreamer/GStreamerRtpTransformBackend.h
-+++ b/Source/WebCore/Modules/mediastream/gstreamer/GStreamerRtpTransformBackend.h
-@@ -22,38 +22,57 @@
- #if ENABLE(WEB_RTC) && USE(GSTREAMER_WEBRTC)
- 
- #include "RTCRtpTransformBackend.h"
-+#include "GRefPtrGStreamer.h"
-+#include <atomic>
- #include <wtf/Lock.h>
-+#include <wtf/WorkQueue.h>
- 
- namespace WebCore {
- 
-+// The encoded frames of a sender (between its encoder and its payloader) or of a receiver
-+// (between its depayloader and its decoder) go to the page's transform, and what comes back
-+// goes on in their place. The backend is kept by the GstWebRTCRTPSender or Receiver, which
-+// the pads' probes ask at each frame: a transform can come before or after the stream.
- class GStreamerRtpTransformBackend : public RTCRtpTransformBackend {
-+public:
-+    struct Stream {
-+        bool isVideo { false };
-+        uint32_t ssrc { 0 };
-+        int payloadType { 0 };
-+        int clockRate { 0 };
-+        String mimeType;
-+    };
-+    static void installProbe(GstPad*, GObject* senderOrReceiver, Stream&&);
-+
- protected:
-     GStreamerRtpTransformBackend(MediaType, Side);
-     void setInputCallback(Callback&&);
-+    void attachTo(GObject* senderOrReceiver);
-+    bool requestKeyFrame(const String&) final;
- 
--protected:
-     MediaType mediaType() const final { return m_mediaType; }
- 
- private:
-     // RTCRtpTransformBackend
-+    void setTransformableFrameCallback(Callback&&) final;
-     void processTransformedFrame(RTCRtpTransformableFrame&) final;
-     void clearTransformableFrameCallback() final;
-     Side side() const final { return m_side; }
- 
-+    bool transform(GstPad*, GstBuffer*, const Stream&);
-+
-     MediaType m_mediaType;
-     Side m_side;
- 
-     Lock m_inputCallbackLock;
--    Callback m_inputCallback;
-+    Callback m_inputCallback WTF_GUARDED_BY_LOCK(m_inputCallbackLock);
-+    bool m_isCleared WTF_GUARDED_BY_LOCK(m_inputCallbackLock) { false };
-+    GRefPtr<GstPad> m_pad WTF_GUARDED_BY_LOCK(m_inputCallbackLock);
- 
-+    const Ref<WorkQueue> m_outputQueue;
-+    std::atomic<unsigned> m_pendingFrames { 0 };
- };
- 
--inline GStreamerRtpTransformBackend::GStreamerRtpTransformBackend(MediaType mediaType, Side side)
--    : m_mediaType(mediaType)
--    , m_side(side)
--{
--}
--
- } // namespace WebCore
- 
- #endif // ENABLE(WEB_RTC) && USE(GSTREAMER_WEBRTC)
-diff --git a/Source/WebCore/Modules/mediastream/gstreamer/GStreamerWebRTCUtils.cpp b/Source/WebCore/Modules/mediastream/gstreamer/GStreamerWebRTCUtils.cpp
-index 56ddb34d..91b8b2e7 100644
---- a/Source/WebCore/Modules/mediastream/gstreamer/GStreamerWebRTCUtils.cpp
-+++ b/Source/WebCore/Modules/mediastream/gstreamer/GStreamerWebRTCUtils.cpp
-@@ -559,6 +559,48 @@ std::optional<int> payloadTypeForEncodingName(const String& encodingName)
-     return { };
- }
- 
-+bool isSameRtpCodec(const GstStructure* a, const GstStructure* b)
-+{
-+    auto name = [](const GstStructure* structure) {
-+        auto value = gstStructureGetString(structure, "encoding-name"_s);
-+        return value ? String(value.span()) : emptyString();
-+    };
-+    auto nameA = name(a);
-+    if (nameA.isEmpty() || !equalIgnoringASCIICase(nameA, name(b)))
-+        return false;
-+    if (gstStructureGet<int>(a, "clock-rate"_s) != gstStructureGet<int>(b, "clock-rate"_s))
-+        return false;
-+
-+    // Only what makes another codec of it: the other parameters (minptime, usedtx...)
-+    // change with the peer's answer.
-+    auto parameter = [](const GstStructure* structure, ASCIILiteral field, ASCIILiteral defaultValue) -> String {
-+        auto* value = gst_structure_get_value(structure, field.characters());
-+        if (!value)
-+            return defaultValue;
-+        GUniquePtr<char> text(gst_value_serialize(value));
-+        return text ? String::fromUTF8(text.get()).convertToASCIILowercase() : String(defaultValue);
-+    };
-+    for (auto field : { "packetization-mode"_s, "profile-id"_s, "profile"_s, "apt"_s }) {
-+        if (parameter(a, field, "0"_s) != parameter(b, field, "0"_s))
-+            return false;
-+    }
-+    // H.264: the profile and its constraints, not the level.
-+    return parameter(a, "profile-level-id"_s, "42e01f"_s).left(4) == parameter(b, "profile-level-id"_s, "42e01f"_s).left(4);
-+}
-+
-+std::optional<int> firstFreePayloadType(NOESCAPE const Function<bool(int)>& isUsed)
-+{
-+    for (int payloadType = 96; payloadType < 128; payloadType++) {
-+        if (!isUsed(payloadType))
-+            return payloadType;
-+    }
-+    for (int payloadType = 35; payloadType < 64; payloadType++) {
-+        if (!isUsed(payloadType))
-+            return payloadType;
-+    }
-+    return { };
-+}
-+
- GRefPtr<GstCaps> capsFromRtpCapabilities(const RTPHeaderExtensionMapping& extensionMapping, const RTCRtpCapabilities& capabilities, Function<void(GstStructure*)> supplementCapsCallback)
- {
-     GRefPtr caps = adoptGRef(gst_caps_new_empty());
-@@ -1088,7 +1130,7 @@ GRefPtr<GstCaps> extractMidAndRidFromRTPBuffer(const GstMappedRtpBuffer& buffer,
-         if (!mid.empty()) {
-             // FIXME: Move this to CStringView as soon as it gains a span constructor.
-             CString midString(mid);
--            gst_caps_set_simple(mediaCaps.get(), "a-mid", G_TYPE_STRING, midString.data(), nullptr);
-+            gst_caps_set_simple(mediaCaps.get(), "a-mid", G_TYPE_STRING, midString.data(), "packet-mid", G_TYPE_STRING, midString.data(), nullptr);
- 
-             if (!rid.empty()) {
-                 // FIXME: Move this to CStringView as soon as it gains a span constructor.
-diff --git a/Source/WebCore/Modules/mediastream/gstreamer/GStreamerWebRTCUtils.h b/Source/WebCore/Modules/mediastream/gstreamer/GStreamerWebRTCUtils.h
-index 6fefd87d..19645ced 100644
---- a/Source/WebCore/Modules/mediastream/gstreamer/GStreamerWebRTCUtils.h
-+++ b/Source/WebCore/Modules/mediastream/gstreamer/GStreamerWebRTCUtils.h
-@@ -347,6 +347,11 @@ private:
- 
- std::optional<int> payloadTypeForEncodingName(const String& encodingName);
- 
-+// Whether two RTP caps structures are the same codec, whatever their payload types.
-+bool isSameRtpCodec(const GstStructure*, const GstStructure*);
-+// A free dynamic payload type (96-127, then 35-63), none when all are in use.
-+std::optional<int> firstFreePayloadType(NOESCAPE const Function<bool(int)>& isUsed);
-+
- using RTPHeaderExtensionMapping = HashMap<String, uint8_t>;
- 
- [[nodiscard]] GRefPtr<GstCaps> capsFromRtpCapabilities(const RTPHeaderExtensionMapping&, const RTCRtpCapabilities&, Function<void(GstStructure*)> supplementCapsCallback);
-diff --git a/Source/WebCore/platform/mediastream/gstreamer/GStreamerIncomingTrackProcessor.cpp b/Source/WebCore/platform/mediastream/gstreamer/GStreamerIncomingTrackProcessor.cpp
-index 9310c1b3..976865c7 100644
---- a/Source/WebCore/platform/mediastream/gstreamer/GStreamerIncomingTrackProcessor.cpp
-+++ b/Source/WebCore/platform/mediastream/gstreamer/GStreamerIncomingTrackProcessor.cpp
-@@ -19,6 +19,8 @@
- #include "config.h"
- #include "GStreamerIncomingTrackProcessor.h"
- 
-+#include "GStreamerRtpTransformBackend.h"
-+
- #if USE(GSTREAMER_WEBRTC)
- 
- #include "GStreamerCommon.h"
-@@ -83,8 +85,36 @@ void GStreamerIncomingTrackProcessor::configure(ThreadSafeWeakPtr<GStreamerMedia
- 
-     g_object_get(m_pad.get(), "transceiver", &m_data.transceiver.outPtr(), nullptr);
- 
-+    // The caps are found by payload type: with the same one in several m-lines they are the
-+    // first m-line's. The packet's own mid tells whose it is, else the transceiver, which is
-+    // the SSRC's when the description has it.
-+    if (auto packetMid = gstStructureGetString(structure, "packet-mid"_s)) {
-+        m_data.mid = packetMid.span();
-+        if (m_sdpMsIdAndTrackId.second.isEmpty())
-+            retrieveMediaStreamAndTrackIdFromSDP();
-+    } else if (m_data.transceiver) {
-+        GUniqueOutPtr<char> mid;
-+        g_object_get(m_data.transceiver.get(), "mid", &mid.outPtr(), nullptr);
-+        if (mid)
-+            m_data.mid = String::fromUTF8(mid.get());
-+        if (m_sdpMsIdAndTrackId.second.isEmpty())
-+            retrieveMediaStreamAndTrackIdFromSDP();
-+    }
-+
-+    // webrtcbin gave the first m-line's when the description did not have the SSRC.
-+    if (auto endPoint = m_endPoint.get(); endPoint && !m_data.mid.isEmpty()) {
-+        forEachTransceiver(endPoint->webrtcBin(), [&](auto&& transceiver) -> bool {
-+            GUniqueOutPtr<char> mid;
-+            g_object_get(transceiver.get(), "mid", &mid.outPtr(), nullptr);
-+            if (!mid || m_data.mid != String::fromUTF8(mid.get()))
-+                return false;
-+            m_data.transceiver = WTF::move(transceiver);
-+            return true;
-+        });
-+    }
-+
-     auto msIdAttribute = gstStructureGetString(structure, "a-msid"_s);
--    if (!msIdAttribute.isEmpty()) {
-+    if (m_sdpMsIdAndTrackId.second.isEmpty() && !msIdAttribute.isEmpty()) {
-         if (startsWith(msIdAttribute.span(), " "_s))
-             m_sdpMsIdAndTrackId = { emptyString(), msIdAttribute.span().subspan(1) };
-         else {
-@@ -165,9 +195,23 @@ void GStreamerIncomingTrackProcessor::retrieveMediaStreamAndTrackIdFromSDP()
-     GUniqueOutPtr<GstWebRTCSessionDescription> description;
-     g_object_get(endPoint->webrtcBin(), "remote-description", &description.outPtr(), nullptr);
- 
--    unsigned mLineIndex;
--    g_object_get(m_data.transceiver.get(), "mlineindex", &mLineIndex, nullptr);
--    const auto media = gst_sdp_message_get_media(description->sdp, mLineIndex);
-+    if (!description)
-+        return;
-+
-+    const GstSDPMedia* media = nullptr;
-+    for (unsigned i = 0; i < gst_sdp_message_medias_len(description->sdp) && !m_data.mid.isEmpty(); i++) {
-+        const auto* candidate = gst_sdp_message_get_media(description->sdp, i);
-+        auto mid = CStringView::unsafeFromUTF8(gst_sdp_media_get_attribute_val(candidate, "mid"));
-+        if (mid && m_data.mid == String(mid.span())) {
-+            media = candidate;
-+            break;
-+        }
-+    }
-+    if (!media && m_data.transceiver) {
-+        unsigned mLineIndex;
-+        g_object_get(m_data.transceiver.get(), "mlineindex", &mLineIndex, nullptr);
-+        media = gst_sdp_message_get_media(description->sdp, mLineIndex);
-+    }
-     if (!media) [[unlikely]]
-         return;
- 
-@@ -226,6 +270,7 @@ GRefPtr<GstElement> GStreamerIncomingTrackProcessor::incomingTrackProcessor()
-         configureVideoRTPDepayloader(element);
-         GRefPtr pad = adoptGRef(gst_element_get_static_pad(element, "sink"));
-         self->installRtpBufferPadProbe(pad);
-+        self->installTransformProbe(element);
-     }), new ThreadSafeWeakPtr { *this }, [](gpointer data, GClosure*) {
-         delete static_cast<ThreadSafeWeakPtr<GStreamerIncomingTrackProcessor>*>(data);
-     }, static_cast<GConnectFlags>(0));
-@@ -324,6 +369,7 @@ GRefPtr<GstElement> GStreamerIncomingTrackProcessor::createParser()
-         configureVideoRTPDepayloader(element);
-         GRefPtr pad = adoptGRef(gst_element_get_static_pad(element, "sink"));
-         self->installRtpBufferPadProbe(pad);
-+        self->installTransformProbe(element);
-     }), new ThreadSafeWeakPtr { *this }, [](gpointer data, GClosure*) {
-         delete static_cast<ThreadSafeWeakPtr<GStreamerIncomingTrackProcessor>*>(data);
-     }, static_cast<GConnectFlags>(0));
-@@ -358,6 +404,27 @@ GRefPtr<GstElement> GStreamerIncomingTrackProcessor::createParser()
-     return parsebin;
- }
- 
-+void GStreamerIncomingTrackProcessor::installTransformProbe(GstElement* depayloader)
-+{
-+    if (!m_data.transceiver)
-+        return;
-+    GRefPtr<GstWebRTCRTPReceiver> receiver;
-+    g_object_get(m_data.transceiver.get(), "receiver", &receiver.outPtr(), nullptr);
-+    if (!receiver)
-+        return;
-+
-+    GStreamerRtpTransformBackend::Stream stream;
-+    stream.isVideo = m_data.type == RealtimeMediaSource::Type::Video;
-+    stream.ssrc = m_data.ssrc;
-+    auto structure = gst_caps_get_structure(m_data.caps.get(), 0);
-+    stream.payloadType = gstStructureGet<int>(structure, "payload"_s).value_or(0);
-+    stream.clockRate = gstStructureGet<int>(structure, "clock-rate"_s).value_or(0);
-+    if (auto name = gstStructureGetString(structure, "encoding-name"_s))
-+        stream.mimeType = makeString(stream.isVideo ? "video/"_s : "audio/"_s, String(name.span()).convertToASCIILowercase());
-+    GRefPtr pad = adoptGRef(gst_element_get_static_pad(depayloader, "src"));
-+    GStreamerRtpTransformBackend::installProbe(pad.get(), G_OBJECT(receiver.get()), WTF::move(stream));
-+}
-+
- void GStreamerIncomingTrackProcessor::installRtpBufferPadProbe(const GRefPtr<GstPad>& pad)
- {
-     gst_pad_add_probe(pad.get(), static_cast<GstPadProbeType>(GST_PAD_PROBE_TYPE_BUFFER), [](GstPad*, GstPadProbeInfo* info, gpointer userData) -> GstPadProbeReturn {
-diff --git a/Source/WebCore/platform/mediastream/gstreamer/GStreamerIncomingTrackProcessor.h b/Source/WebCore/platform/mediastream/gstreamer/GStreamerIncomingTrackProcessor.h
-index 10811a76..c3294574 100644
---- a/Source/WebCore/platform/mediastream/gstreamer/GStreamerIncomingTrackProcessor.h
-+++ b/Source/WebCore/platform/mediastream/gstreamer/GStreamerIncomingTrackProcessor.h
-@@ -59,6 +59,7 @@ private:
-     GRefPtr<GstElement> createParser();
- 
-     void installRtpBufferPadProbe(const GRefPtr<GstPad>&);
-+    void installTransformProbe(GstElement* depayloader);
- 
-     void trackReady();
-     void trackHasReceivedFirstPacket();
-diff --git a/Source/WebCore/platform/mediastream/gstreamer/GStreamerRTPPacketizer.cpp b/Source/WebCore/platform/mediastream/gstreamer/GStreamerRTPPacketizer.cpp
-index eedaea91..038543e6 100644
---- a/Source/WebCore/platform/mediastream/gstreamer/GStreamerRTPPacketizer.cpp
-+++ b/Source/WebCore/platform/mediastream/gstreamer/GStreamerRTPPacketizer.cpp
-@@ -23,6 +23,7 @@
- #if USE(GSTREAMER_WEBRTC)
- 
- #include "GStreamerCommon.h"
-+#include "GStreamerRtpTransformBackend.h"
- #include "GStreamerWebRTCCommon.h"
- #include <gst/rtp/rtp.h>
- #include <wtf/PrintStream.h>
-@@ -116,6 +117,22 @@ void GStreamerRTPPacketizer::configureExtensions()
-     g_signal_emit_by_name(m_payloader.get(), "add-extension", extension.get());
- }
- 
-+void GStreamerRTPPacketizer::setSender(GstWebRTCRTPSender* sender)
-+{
-+    GRefPtr pad = adoptGRef(gst_element_get_static_pad(m_encoder.get(), "src"));
-+    GStreamerRtpTransformBackend::Stream stream;
-+    if (auto parameters = rtpParameters()) {
-+        auto media = gstStructureGetString(parameters.get(), "media"_s);
-+        stream.isVideo = media == "video"_s;
-+        stream.ssrc = gstStructureGet<unsigned>(parameters.get(), "ssrc"_s).value_or(0);
-+        stream.clockRate = gstStructureGet<int>(parameters.get(), "clock-rate"_s).value_or(0);
-+        if (auto name = gstStructureGetString(parameters.get(), "encoding-name"_s))
-+            stream.mimeType = makeString(stream.isVideo ? "video/"_s : "audio/"_s, String(name.span()).convertToASCIILowercase());
-+    }
-+    stream.payloadType = payloadType().value_or(0);
-+    GStreamerRtpTransformBackend::installProbe(pad.get(), G_OBJECT(sender), WTF::move(stream));
-+}
-+
- void GStreamerRTPPacketizer::ensureMidExtension(const String& mid)
- {
-     if (!gst_check_version(1, 24, 0)) {
-@@ -151,9 +168,24 @@ void GStreamerRTPPacketizer::ensureMidExtension(const String& mid)
-     if (m_midExtension)
-         return;
- 
-+    // The identifier is the one the description has for it, or the peer reads another extension.
-+    unsigned identifier = totalExtensions + 1;
-+    if (auto parameters = rtpParameters()) {
-+        gstStructureForeach(parameters.get(), [&](auto id, const auto value) -> bool {
-+            auto name = gstIdToString(id);
-+            if (!name.startsWith("extmap-"_s))
-+                return true;
-+            const GValue* uri = GST_VALUE_HOLDS_ARRAY(value) ? gst_value_array_get_value(value, 1) : value;
-+            if (!uri || !G_VALUE_HOLDS_STRING(uri) || StringView::fromLatin1(g_value_get_string(uri)) != midURI)
-+                return true;
-+            identifier = WTF::parseInteger<unsigned>(name.substring(7)).value_or(identifier);
-+            return false;
-+        });
-+    }
-+
-     GST_DEBUG_OBJECT(m_bin.get(), "Adding mid extension for mid %s", mid.ascii().data());
-     m_midExtension = adoptGRef(gst_rtp_header_extension_create_from_uri(GST_RTP_HDREXT_BASE "sdes:mid"));
--    gst_rtp_header_extension_set_id(m_midExtension.get(), totalExtensions + 1);
-+    gst_rtp_header_extension_set_id(m_midExtension.get(), identifier);
-     GST_DEBUG_OBJECT(m_bin.get(), "Created mid extension %" GST_PTR_FORMAT, m_midExtension.get());
-     g_object_set(m_midExtension.get(), "mid", mid.utf8().data(), nullptr);
-     g_signal_emit_by_name(m_payloader.get(), "add-extension", m_midExtension.get());
-diff --git a/Source/WebCore/platform/mediastream/gstreamer/GStreamerRTPPacketizer.h b/Source/WebCore/platform/mediastream/gstreamer/GStreamerRTPPacketizer.h
-index 1207da73..4bf9b308 100644
---- a/Source/WebCore/platform/mediastream/gstreamer/GStreamerRTPPacketizer.h
-+++ b/Source/WebCore/platform/mediastream/gstreamer/GStreamerRTPPacketizer.h
-@@ -42,6 +42,8 @@ public:
- 
-     void configureExtensions();
-     void ensureMidExtension(const String&);
-+    // The encoded frames go through the sender's transform, if the page gives it one.
-+    void setSender(GstWebRTCRTPSender*);
- 
-     String rtpStreamId() const;
-     std::optional<int> payloadType() const;
-diff --git a/Source/WebCore/platform/mediastream/gstreamer/RealtimeOutgoingMediaSourceGStreamer.cpp b/Source/WebCore/platform/mediastream/gstreamer/RealtimeOutgoingMediaSourceGStreamer.cpp
-index 99473dc0..5b0268aa 100644
---- a/Source/WebCore/platform/mediastream/gstreamer/RealtimeOutgoingMediaSourceGStreamer.cpp
-+++ b/Source/WebCore/platform/mediastream/gstreamer/RealtimeOutgoingMediaSourceGStreamer.cpp
-@@ -276,6 +276,8 @@ void RealtimeOutgoingMediaSourceGStreamer::setSinkPad(GRefPtr<GstPad>&& pad)
-         source->codecPreferencesChanged();
-     }), this);
-     g_object_get(m_transceiver.get(), "sender", &m_sender.outPtr(), nullptr);
-+    for (auto& packetizer : m_packetizers)
-+        packetizer->setSender(m_sender.get());
- 
-     checkMid();
-     g_signal_connect_swapped(m_transceiver.get(), "notify::mid", G_CALLBACK(+[](RealtimeOutgoingMediaSourceGStreamer* source) {
-@@ -291,10 +293,15 @@ void RealtimeOutgoingMediaSourceGStreamer::checkMid()
-     if (!mid)
-         return;
- 
--    if (equal(m_mid, mid.span()))
-+    setMid(String(mid.span()));
-+}
-+
-+void RealtimeOutgoingMediaSourceGStreamer::setMid(const String& mid)
-+{
-+    if (mid.isEmpty() || m_mid == mid)
-         return;
- 
--    m_mid = mid.span();
-+    m_mid = mid;
-     for (auto& packetizer : m_packetizers)
-         packetizer->ensureMidExtension(m_mid);
- 
-@@ -512,6 +519,8 @@ bool RealtimeOutgoingMediaSourceGStreamer::linkPacketizer(RefPtr<GStreamerRTPPac
-         gst_bin_remove(GST_BIN_CAST(m_bin.get()), packetizerBin);
-         return false;
-     }
-+    if (m_sender)
-+        packetizer->setSender(m_sender.get());
-     m_packetizers.append(WTF::move(packetizer));
-     return true;
- }
-@@ -644,6 +653,12 @@ bool RealtimeOutgoingMediaSourceGStreamer::configurePacketizers(GRefPtr<GstCaps>
-         gst_structure_set(structure, extensionIdentifier.ascii().data(), G_TYPE_STRING, GST_RTP_HDREXT_BASE "sdes:mid", nullptr);
-     }
- 
-+    // Known before these packetizers were made: checkMid() does not tell it again.
-+    if (!m_mid.isEmpty()) {
-+        for (auto& packetizer : m_packetizers)
-+            packetizer->ensureMidExtension(m_mid);
-+    }
-+
-     GST_DEBUG_OBJECT(m_bin.get(), "Setting RTP funnel caps to %" GST_PTR_FORMAT, rtpCaps.get());
-     g_object_set(m_rtpCapsfilter.get(), "caps", rtpCaps.get(), nullptr);
-     return true;
-diff --git a/Source/WebCore/platform/mediastream/gstreamer/RealtimeOutgoingMediaSourceGStreamer.h b/Source/WebCore/platform/mediastream/gstreamer/RealtimeOutgoingMediaSourceGStreamer.h
-index 73ef2cad..89c91ab6 100644
---- a/Source/WebCore/platform/mediastream/gstreamer/RealtimeOutgoingMediaSourceGStreamer.h
-+++ b/Source/WebCore/platform/mediastream/gstreamer/RealtimeOutgoingMediaSourceGStreamer.h
-@@ -54,6 +54,7 @@ public:
-     void link();
-     const GRefPtr<GstPad>& pad() const { return m_webrtcSinkPad; }
-     void setSinkPad(GRefPtr<GstPad>&&);
-+    void setMid(const String&);
- 
-     GRefPtr<GstWebRTCRTPSender> sender() const { return m_sender; }
-     GRefPtr<GstElement> bin() const { return m_bin; }
-diff --git a/Source/WebKit/WebProcess/WebPage/CoordinatedGraphics/NonCompositedFrameRenderer.cpp b/Source/WebKit/WebProcess/WebPage/CoordinatedGraphics/NonCompositedFrameRenderer.cpp
-index 73726e30..fc634716 100644
---- a/Source/WebKit/WebProcess/WebPage/CoordinatedGraphics/NonCompositedFrameRenderer.cpp
-+++ b/Source/WebKit/WebProcess/WebPage/CoordinatedGraphics/NonCompositedFrameRenderer.cpp
-@@ -177,6 +177,34 @@ bool NonCompositedFrameRenderer::canUpdateRendering() const
-     return !m_pendingNotifyFrame;
- }
- 
-+#if ENABLE(DAMAGE_TRACKING)
-+// The buffer to draw on is some frames old and its damage has what each of them changed, often
-+// the same place: drawn once per rect, an area would be painted again for every buffer there is.
-+// Two rects that overlap become one when that is no more to paint than the two.
-+static Damage::Rects rectsToPaint(const Damage& damage)
-+{
-+    auto area = [](const IntRect& rect) { return static_cast<int64_t>(rect.width()) * rect.height(); };
-+    auto rects = damage.rects();
-+    for (size_t i = 0; i < rects.size();) {
-+        bool united = false;
-+        for (size_t j = i + 1; j < rects.size(); ++j) {
-+            if (!rects[i].intersects(rects[j]))
-+                continue;
-+            auto both = unionRect(rects[i], rects[j]);
-+            if (area(both) > area(rects[i]) + area(rects[j]))
-+                continue;
-+            rects[i] = both;
-+            rects.removeAt(j);
-+            united = true;
-+            break;
-+        }
-+        // A bigger rect may now reach the ones before it.
-+        i = united ? 0 : i + 1;
-+    }
-+    return rects;
-+}
-+#endif
-+
- void NonCompositedFrameRenderer::updateRendering()
- {
-     invalidateRenderingUpdateRunLoopObserver();
-@@ -257,7 +285,7 @@ void NonCompositedFrameRenderer::updateRendering()
-                 clearPaint.setBlendMode(SkBlendMode::kSrc);
-             }
- 
--            for (const auto& rect : *renderTargetDamage) {
-+            for (const auto& rect : rectsToPaint(*renderTargetDamage)) {
-                 auto scaledRect = rect;
-                 scaledRect.scale(1 / webPage->deviceScaleFactor());
-                 if (clearColor)
