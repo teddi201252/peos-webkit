@@ -42,7 +42,7 @@ small, and listed below.
 | `patches/0001-peos.patch` | every change to WebKit's sources, against the release |
 | `webview/` | PeOS's web view (`webview.c`, GLib and WebKit's API) and the one `main` of the web view, the WebProcess and the NetworkProcess (`main.cpp`) |
 | `data/` | what goes beside it in `/system/webkit`: Fontconfig's configuration (the pages' fonts and CSS families) and the web's file types |
-| `gst/` | GStreamer on PeOS: the plugins linked in and registered at the start (`plugins.c`: no `dlopen`, no registry), PeOS's sound (`peosaudiosink.c`), its microphone and cameras (`peossrc.c`) |
+| `gst/` | GStreamer on PeOS: the plugins linked in and registered at the start (`plugins.c`: no `dlopen`, no registry), PeOS's sound (`peosaudiosink.c`), its microphone, its cameras and the screen a page shares (`peossrc.c`) |
 | `LICENSE` | the GNU LGPL 2.1, WebKit's licence; each file the patch touches keeps its own (LGPL 2.1 or BSD) |
 
 ## What the patch does

@@ -13,7 +13,7 @@
     X(coreelements) X(typefindfunctions) X(app) X(playback) X(audioconvert) X(audioresample) X(audiomixer) \
     X(audiorate) X(videoconvertscale) X(videorate) X(volume) X(gio) X(opus) X(matroska) X(isomp4) X(vpx) \
     X(audioparsers) X(wavparse) X(id3demux) X(interleave) X(rtp) X(rtpmanager) X(autodetect) X(videoparsersbad) \
-    X(audiofx) X(subenc) X(opusparse) X(mpg123) \
+    X(audiofx) X(subenc) X(opusparse) X(mpg123) X(level) \
     X(audiotestsrc) X(videotestsrc) X(dtmf) X(alaw) X(mulaw) X(inter) X(webrtc) X(dtls) X(srtp) X(sctp) X(nice) \
     X(peos) X(peossrc)
 

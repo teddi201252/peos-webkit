@@ -266,7 +266,7 @@ icu_data() {
 # registers, each a static library with its .pc (lib/gstreamer-1.0).
 PEOS_GST_PLUGINS="coreelements typefindfunctions app playback audioconvert audioresample audiomixer audiorate
     videoconvertscale videorate volume gio opus matroska isomp4 vpx audioparsers wavparse id3demux interleave rtp
-    rtpmanager autodetect videoparsersbad audiofx subenc opusparse mpg123
+    rtpmanager autodetect videoparsersbad audiofx subenc opusparse mpg123 level
     audiotestsrc videotestsrc dtmf alaw mulaw inter webrtc dtls srtp sctp nice"
 gst_libs() {
     local p pcs=""

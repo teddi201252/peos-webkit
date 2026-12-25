@@ -33,6 +33,7 @@ typedef struct {
     uint64_t surface_len;
     char *menu_image;          // the image of its last PEOS_WV_MENU (PEOS_WV_SAVE_IMAGE)
     uint32_t menu_n;           // which menu: a later one drops those still being asked
+    int32_t held;              // PEOS_WV_CAPTURE_*: told to the app
 } page_t;
 
 static int64_t g_fd = -1;
@@ -223,6 +224,28 @@ static void send_state(page_t *p)
     send_msg(PEOS_WV_STATE, p->id, flags, progress, 0, 0, NULL, -1);
 }
 
+// What the page holds: the microphone, the camera, the screen.
+static void on_capture(GObject *object, GParamSpec *spec, gpointer data)
+{
+    (void)spec;
+    (void)data;
+    WebKitWebView *v = WEBKIT_WEB_VIEW(object);
+    page_t *p = page_by_web_view(v);
+    if (!p)
+        return;
+    int32_t held = 0;
+    if (webkit_web_view_get_microphone_capture_state(v) != WEBKIT_MEDIA_CAPTURE_STATE_NONE)
+        held |= PEOS_WV_CAPTURE_MICROPHONE;
+    if (webkit_web_view_get_camera_capture_state(v) != WEBKIT_MEDIA_CAPTURE_STATE_NONE)
+        held |= PEOS_WV_CAPTURE_CAMERA;
+    if (webkit_web_view_get_display_capture_state(v) != WEBKIT_MEDIA_CAPTURE_STATE_NONE)
+        held |= PEOS_WV_CAPTURE_SCREEN;
+    if (held == p->held)
+        return;
+    p->held = held;
+    send_msg(PEOS_WV_CAPTURE, p->id, held, 0, 0, 0, NULL, -1);
+}
+
 static void on_notify(GObject *object, GParamSpec *spec, gpointer data)
 {
     (void)data;
@@ -284,7 +307,8 @@ static gboolean on_permission(WebKitWebView *web_view, WebKitPermissionRequest *
         kind = PEOS_WV_ASK_LOCATION;
     else if (WEBKIT_IS_USER_MEDIA_PERMISSION_REQUEST(request)) {
         WebKitUserMediaPermissionRequest *m = WEBKIT_USER_MEDIA_PERMISSION_REQUEST(request);
-        kind = webkit_user_media_permission_is_for_video_device(m) ? PEOS_WV_ASK_CAMERA : PEOS_WV_ASK_MICROPHONE;
+        kind = webkit_user_media_permission_is_for_display_device(m) ? PEOS_WV_ASK_SCREEN
+             : webkit_user_media_permission_is_for_video_device(m) ? PEOS_WV_ASK_CAMERA : PEOS_WV_ASK_MICROPHONE;
         both = kind == PEOS_WV_ASK_CAMERA && webkit_user_media_permission_is_for_audio_device(m);
     }
     if (!p || !kind) {
@@ -691,6 +715,11 @@ static void new_page(uint32_t id, uint32_t w, uint32_t h)
         snprintf(sig, sizeof sig, "notify::%s", *n);
         g_signal_connect(p->web_view, sig, G_CALLBACK(on_notify), NULL);
     }
+    for (const char *const *n = (const char *const[]){ "microphone", "camera", "display", NULL }; *n; n++) {
+        char sig[64];
+        snprintf(sig, sizeof sig, "notify::%s-capture-state", *n);
+        g_signal_connect(p->web_view, sig, G_CALLBACK(on_capture), NULL);
+    }
     g_signal_connect(p->web_view, "load-failed", G_CALLBACK(on_load_failed), NULL);
     g_signal_connect(p->web_view, "create", G_CALLBACK(on_create), NULL);
     g_signal_connect(p->web_view, "permission-request", G_CALLBACK(on_permission), NULL);
@@ -871,7 +900,12 @@ static void handle(const peos_webview_msg_t *m, const char *text)
     case PEOS_WV_PERMISSION: {
         WebKitPermissionRequest *req = g_hash_table_lookup(g_asks, GINT_TO_POINTER(m->v[0]));
         if (req) {
-            if (m->v[1])
+            if (m->v[1] && m->v[2] && WEBKIT_IS_USER_MEDIA_PERMISSION_REQUEST(req)) {
+                // the pictures' memory, for peosscreensrc in the page's process
+                char id[32];
+                snprintf(id, sizeof id, "peos-screen:%u", (unsigned)m->v[2]);
+                webkit_user_media_permission_request_allow_screen(WEBKIT_USER_MEDIA_PERMISSION_REQUEST(req), id, text);
+            } else if (m->v[1])
                 webkit_permission_request_allow(req);
             else
                 webkit_permission_request_deny(req);
@@ -879,6 +913,14 @@ static void handle(const peos_webview_msg_t *m, const char *text)
         }
         break;
     }
+    case PEOS_WV_STOP_CAPTURE:
+        if (p && (m->v[0] & PEOS_WV_CAPTURE_SCREEN))
+            webkit_web_view_set_display_capture_state(p->web_view, WEBKIT_MEDIA_CAPTURE_STATE_NONE);
+        if (p && (m->v[0] & PEOS_WV_CAPTURE_CAMERA))
+            webkit_web_view_set_camera_capture_state(p->web_view, WEBKIT_MEDIA_CAPTURE_STATE_NONE);
+        if (p && (m->v[0] & PEOS_WV_CAPTURE_MICROPHONE))
+            webkit_web_view_set_microphone_capture_state(p->web_view, WEBKIT_MEDIA_CAPTURE_STATE_NONE);
+        break;
     case PEOS_WV_FORGET:
         forget(text);
         break;

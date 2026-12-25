@@ -17,7 +17,10 @@
 
 typedef struct {
     GstAudioSink parent;
-    int64_t fd;
+    int64_t fd;         // PeOS's playback stream, from the first sound to the pause; -1: none
+    gboolean refused;   // it did not open: silent, asked again every second (again)
+    gint64 again, clock;
+    GMutex lock;        // fd: the ring buffer's thread writes, a pause (sink_reset) lets it go
 } PeosAudioSink;
 
 typedef struct {
@@ -32,14 +35,22 @@ static GstStaticPadTemplate sink_template = GST_STATIC_PAD_TEMPLATE(
 
 static gboolean sink_open(GstAudioSink *sink)
 {
+    // Not opened here: a page keeps tens of sounds ready (Discord's notices) and
+    // PeOS mixes so many at once. sink_write opens it at the first sound.
     PeosAudioSink *self = (PeosAudioSink *)sink;
-    self->fd = peos_audio_open();
-    if (self->fd < 0) {
-        g_printerr("peosaudiosink: no sound card: silent\n");
-        return TRUE;
-    }
-    g_printerr("peosaudiosink: the sound out is open\n");   // a line in the log: a page's sound played
+    self->fd = -1;
+    self->refused = FALSE;
     return TRUE;
+}
+
+static void let_go(PeosAudioSink *self)
+{
+    g_mutex_lock(&self->lock);
+    if (self->fd >= 0)
+        (void)peos_fclose((uint64_t)self->fd);
+    self->fd = -1;
+    self->refused = FALSE;
+    g_mutex_unlock(&self->lock);
 }
 
 static gboolean sink_prepare(GstAudioSink *sink, GstAudioRingBufferSpec *spec)
@@ -53,28 +64,51 @@ static gboolean sink_prepare(GstAudioSink *sink, GstAudioRingBufferSpec *spec)
 
 static gboolean sink_unprepare(GstAudioSink *sink)
 {
-    (void)sink;
+    let_go((PeosAudioSink *)sink);
     return TRUE;
 }
 
 static gboolean sink_close(GstAudioSink *sink)
 {
-    PeosAudioSink *self = (PeosAudioSink *)sink;
-    if (self->fd >= 0)
-        (void)peos_fclose((uint64_t)self->fd);
-    self->fd = -1;
+    let_go((PeosAudioSink *)sink);
     return TRUE;
 }
 
 static gint sink_write(GstAudioSink *sink, gpointer data, guint length)
 {
     PeosAudioSink *self = (PeosAudioSink *)sink;
-    (void)data;
-    if (self->fd < 0) {   // no card: the time the sound would take (48 kHz, 4 bytes a frame)
-        g_usleep((gulong)((guint64)length * 1000000u / (48000u * 4u)));
+    g_mutex_lock(&self->lock);
+    if (self->fd < 0) {
+        gint64 now = g_get_monotonic_time();
+        if (!self->refused || now >= self->again) {
+            self->fd = peos_audio_open();
+            if (self->fd >= 0) {
+                g_printerr("peosaudiosink: the sound out is open\n");   // a line in the log: a page's sound played
+            } else {
+                if (!self->refused) {
+                    g_printerr("peosaudiosink: no sound card, or no room in the mixer: silent\n");
+                    self->clock = now;
+                }
+                self->refused = TRUE;
+                self->again = now + 1000000;   // asked again: a place may be free
+            }
+        }
+    }
+    if (self->fd < 0) {   // silent, in the time the sound takes (48 kHz, 4 bytes a frame), by the clock:
+                          // Web Audio goes at this pace, and a call's voice with it
+        gint64 now = g_get_monotonic_time();
+        if (self->clock < now - 100000)
+            self->clock = now;
+        self->clock += (gint64)length * 1000000 / (48000 * 4);
+        gint64 until = self->clock;
+        g_mutex_unlock(&self->lock);
+        if (until > now)
+            g_usleep((gulong)(until - now));
         return (gint)length;
     }
+    self->refused = FALSE;
     uint64_t done = peos_fwrite((uint64_t)self->fd, data, length);   // waits for room
+    g_mutex_unlock(&self->lock);
     return done == (uint64_t)-1 ? -1 : (gint)done;
 }
 
@@ -84,14 +118,23 @@ static guint sink_delay(GstAudioSink *sink)
     return 0;   // the stream does not say what it holds yet: the ring's own latency only
 }
 
+// A pause or a seek: what was given plays to its end (a segment or two), the
+// place in the mixer is another sound's until the next one of ours.
 static void sink_reset(GstAudioSink *sink)
 {
-    (void)sink;
+    let_go((PeosAudioSink *)sink);
+}
+
+static void sink_finalize(GObject *object)
+{
+    g_mutex_clear(&((PeosAudioSink *)object)->lock);
+    G_OBJECT_CLASS(peos_audio_sink_parent_class)->finalize(object);
 }
 
 static void peos_audio_sink_init(PeosAudioSink *self)
 {
     self->fd = -1;
+    g_mutex_init(&self->lock);
 }
 
 static void peos_audio_sink_class_init(PeosAudioSinkClass *klass)
@@ -101,6 +144,7 @@ static void peos_audio_sink_class_init(PeosAudioSinkClass *klass)
     gst_element_class_set_static_metadata(element, "PeOS audio sink", "Sink/Audio",
                                           "Plays sound with PeOS's playback stream", "PeOS");
     gst_element_class_add_static_pad_template(element, &sink_template);
+    G_OBJECT_CLASS(klass)->finalize = sink_finalize;
     audio->open = sink_open;
     audio->prepare = sink_prepare;
     audio->unprepare = sink_unprepare;

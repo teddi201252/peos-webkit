@@ -1032,10 +1032,22 @@ index 0a99994f..ff3eab72 100644
  
      CheckedRef consumer = body().consumer();
 diff --git a/Source/WebCore/Modules/mediastream/gstreamer/GStreamerMediaEndpoint.cpp b/Source/WebCore/Modules/mediastream/gstreamer/GStreamerMediaEndpoint.cpp
-index f9dd520c..6bbef576 100644
+index f9dd520c..4a8fe25b 100644
 --- a/Source/WebCore/Modules/mediastream/gstreamer/GStreamerMediaEndpoint.cpp
 +++ b/Source/WebCore/Modules/mediastream/gstreamer/GStreamerMediaEndpoint.cpp
-@@ -369,9 +369,10 @@ void GStreamerMediaEndpoint::teardownPipeline()
+@@ -202,6 +202,11 @@ bool GStreamerMediaEndpoint::initializePipeline()
+     if (!m_webrtcBin)
+         m_webrtcBin = gst_element_factory_create(webrtcBinFactory.get(), binName.ascii().data());
+ 
++    // An m-line that stops and begins again (somebody mutes, leaves and comes back) is the same
++    // track: with its pad ended instead, the first packet after goes back as an end of the stream
++    // up to the transport all the lines share, and nobody is heard any more.
++    g_object_set(m_webrtcBin.get(), "reuse-source-pads", TRUE, nullptr);
++
+     if (auto peerConnectionBackend = this->peerConnectionBackend()) {
+         if (auto udpPortsRange = peerConnectionBackend->udpPortsRange()) {
+             auto [minPort, maxPort] = *udpPortsRange;
+@@ -369,9 +374,10 @@ void GStreamerMediaEndpoint::teardownPipeline()
          g_signal_handlers_disconnect_by_data(m_webrtcBin.get(), this);
      disconnectSimpleBusMessageCallback(m_pipeline.get());
  
@@ -1047,7 +1059,7 @@ index f9dd520c..6bbef576 100644
  
      m_trackProcessors.clear();
      m_incomingDataChannels.clear();
-@@ -734,6 +735,9 @@ void GStreamerMediaEndpoint::linkOutgoingSources(GstSDPMessage* sdpMessage)
+@@ -734,6 +740,9 @@ void GStreamerMediaEndpoint::linkOutgoingSources(GstSDPMessage* sdpMessage)
                  auto sinkPad = requestPad(rtpCaps, source->mediaStreamID());
                  source->setSinkPad(WTF::move(sinkPad));
              }
@@ -1057,7 +1069,7 @@ index f9dd520c..6bbef576 100644
  
              auto& sinkPad = source->pad();
              if (gst_pad_is_linked(sinkPad.get())) [[unlikely]] {
-@@ -1228,7 +1232,11 @@ GRefPtr<GstPad> GStreamerMediaEndpoint::requestPad(const GRefPtr<GstCaps>& allow
+@@ -1228,7 +1237,11 @@ GRefPtr<GstPad> GStreamerMediaEndpoint::requestPad(const GRefPtr<GstCaps>& allow
  {
      GST_DEBUG_OBJECT(m_pipeline.get(), "Requesting sink pad for %" GST_PTR_FORMAT " and mediaStreamID %s", allowedCaps.get(), mediaStreamID.ascii().data());
      GRefPtr caps = adoptGRef(gst_caps_copy(allowedCaps.get()));
@@ -1070,7 +1082,7 @@ index f9dd520c..6bbef576 100644
      unsigned i = 0;
      while (i < gst_caps_get_size(caps.get())) {
          auto* structure = gst_caps_get_structure(caps.get(), i);
-@@ -1240,10 +1248,8 @@ GRefPtr<GstPad> GStreamerMediaEndpoint::requestPad(const GRefPtr<GstCaps>& allow
+@@ -1240,10 +1253,8 @@ GRefPtr<GstPad> GStreamerMediaEndpoint::requestPad(const GRefPtr<GstCaps>& allow
          if (auto encodingName = gstStructureGetString(structure, "encoding-name"_s))
              payloadType = payloadTypeForEncodingName(encodingName.span());
  
@@ -1083,7 +1095,7 @@ index f9dd520c..6bbef576 100644
          if (!payloadType) {
              GST_WARNING_OBJECT(m_pipeline.get(), "Payload type will not fit in SDP offer. Removing codec from preferences: %" GST_PTR_FORMAT, structure);
              gst_caps_remove_structure(caps.get(), i);
-@@ -1697,37 +1703,85 @@ void GStreamerMediaEndpoint::removeRemoteStream(GstPad*)
+@@ -1697,37 +1708,85 @@ void GStreamerMediaEndpoint::removeRemoteStream(GstPad*)
      notImplemented();
  }
  
@@ -1192,7 +1204,7 @@ index f9dd520c..6bbef576 100644
      return payloadType;
  }
  
-@@ -1826,12 +1880,14 @@ ExceptionOr<GStreamerMediaEndpoint::Backends> GStreamerMediaEndpoint::createTran
+@@ -1826,12 +1885,14 @@ ExceptionOr<GStreamerMediaEndpoint::Backends> GStreamerMediaEndpoint::createTran
          source->setRtpHeaderExtensionMapping(rtpHeaderExtensionMapping);
      }, [](std::nullptr_t&) { });
  
@@ -1211,7 +1223,7 @@ index f9dd520c..6bbef576 100644
          if (msidSet)
              return;
          if (msid.isEmpty())
-@@ -2013,6 +2069,51 @@ GStreamerRtpSenderBackend::Source GStreamerMediaEndpoint::createSourceForTrack(M
+@@ -2013,6 +2074,51 @@ GStreamerRtpSenderBackend::Source GStreamerMediaEndpoint::createSourceForTrack(M
      return RealtimeOutgoingVideoSourceGStreamer::create(m_ssrcGenerator, track.mediaStreamId(), track);
  }
  
@@ -1414,7 +1426,7 @@ index f96503a7..60d5d5d4 100644
  
  } // namespace WebCore
 diff --git a/Source/WebCore/Modules/mediastream/gstreamer/GStreamerRtpSenderBackend.cpp b/Source/WebCore/Modules/mediastream/gstreamer/GStreamerRtpSenderBackend.cpp
-index 7de865f8..e2efb272 100644
+index 7de865f8..8d1b2826 100644
 --- a/Source/WebCore/Modules/mediastream/gstreamer/GStreamerRtpSenderBackend.cpp
 +++ b/Source/WebCore/Modules/mediastream/gstreamer/GStreamerRtpSenderBackend.cpp
 @@ -171,6 +171,13 @@ bool GStreamerRtpSenderBackend::replaceTrack(RTCRtpSender& sender, MediaStreamTr
@@ -1424,14 +1436,37 @@ index 7de865f8..e2efb272 100644
 +    // A transceiver made to receive only has no source: with a track it needs one, or the
 +    // track is never sent once the direction changes.
 +    if (newTrack && !hasSource()) {
-+        m_source = peerConnectionBackend->addSourceForSender(*this, *newTrack, GUniquePtr<GstStructure>(m_initData ? gst_structure_copy(m_initData.get()) : nullptr));
++        m_source = peerConnectionBackend->addSourceForSender(*this, *newTrack, GUniquePtr<GstStructure>(m_currentParameters ? gst_structure_copy(m_currentParameters.get()) : m_initData ? gst_structure_copy(m_initData.get()) : nullptr));
 +        return true;
 +    }
 +
      peerConnectionBackend->trackWasReplaced(previousTrackId, newTrack ? newTrack->id() : emptyString());
      return true;
  }
-@@ -294,7 +301,9 @@ std::unique_ptr<RTCDTMFSenderBackend> GStreamerRtpSenderBackend::createDTMFBacke
+@@ -244,8 +251,20 @@ static bool validateModifiedParameters(const RTCRtpSendParameters& newParameters
+ 
+ void GStreamerRtpSenderBackend::setParameters(const RTCRtpSendParameters& parameters, DOMPromiseDeferred<void>&& promise)
+ {
+-    if (!hasSource()) {
+-        promise.reject(ExceptionCode::NotSupportedError);
++    if (!hasSource() && m_rtcSender) {
++        // Nothing to send yet (a transceiver made to receive): kept for the track to come.
++        if (!validateModifiedParameters(parameters, getParameters())) {
++            promise.reject(ExceptionCode::InvalidModificationError, "parameters are not valid"_s);
++            return;
++        }
++        bool isVideo = parameters.encodings.containsIf([](auto& encoding) { return !!encoding.scaleResolutionDownBy; });
++        auto keptParameters = fromRTCSendParameters(parameters, isVideo ? "video"_s : "audio"_s);
++        if (keptParameters.hasException()) {
++            promise.reject(keptParameters.releaseException());
++            return;
++        }
++        m_currentParameters = keptParameters.releaseReturnValue();
++        promise.resolve();
+         return;
+     }
+ 
+@@ -294,7 +313,9 @@ std::unique_ptr<RTCDTMFSenderBackend> GStreamerRtpSenderBackend::createDTMFBacke
  
  Ref<RTCRtpTransformBackend> GStreamerRtpSenderBackend::rtcRtpTransformBackend()
  {
@@ -2278,10 +2313,22 @@ index 582eb782..b47da057 100644
      if (chassisType() == WTF::ChassisType::Mobile)
          uaString.append("Mobile "_s);
 diff --git a/Source/WebCore/platform/graphics/gstreamer/MediaPlayerPrivateGStreamer.cpp b/Source/WebCore/platform/graphics/gstreamer/MediaPlayerPrivateGStreamer.cpp
-index f8661f7f..46127d49 100644
+index f8661f7f..676c1c51 100644
 --- a/Source/WebCore/platform/graphics/gstreamer/MediaPlayerPrivateGStreamer.cpp
 +++ b/Source/WebCore/platform/graphics/gstreamer/MediaPlayerPrivateGStreamer.cpp
-@@ -2917,6 +2917,13 @@ void MediaPlayerPrivateGStreamer::downloadBufferFileCreatedCallback(MediaPlayerP
+@@ -1258,6 +1258,11 @@ void MediaPlayerPrivateGStreamer::setPlaybinURL(const URL& url)
+     m_url = URL { cleanURLString };
+     GST_INFO_OBJECT(pipeline(), "Load %s", m_url.string().utf8().data());
+     g_object_set(m_pipeline.get(), "uri", m_url.string().utf8().data(), nullptr);
++
++    // Now it is known to be a media stream: a player made out of sight resumes here, or a call's
++    // muted picture (one's own camera, the screen shared) stays black for ever.
++    if (isMediaStreamPlayer() && isSuspended())
++        managePlayerSuspend();
+ }
+ 
+ static void setSyncOnClock(GstElement* element, bool sync)
+@@ -2917,6 +2922,13 @@ void MediaPlayerPrivateGStreamer::downloadBufferFileCreatedCallback(MediaPlayerP
  
      g_signal_handlers_disconnect_by_func(player->m_downloadBuffer.get(), reinterpret_cast<gpointer>(downloadBufferFileCreatedCallback), player);
  
@@ -2295,6 +2342,123 @@ index f8661f7f..46127d49 100644
      GUniqueOutPtr<char> downloadFileChars;
      g_object_get(player->m_downloadBuffer.get(), "temp-location", &downloadFileChars.outPtr(), nullptr);
      auto downloadFile = GMallocString::unsafeAdoptFromUTF8(WTF::move(downloadFileChars));
+@@ -4284,7 +4296,7 @@ void MediaPlayerPrivateGStreamer::setViewportVisibility(ViewportVisibility visib
+ 
+ void MediaPlayerPrivateGStreamer::managePlayerSuspend()
+ {
+-    if (!m_pipeline || isMediaStreamPlayer())
++    if (!m_pipeline)
+         return;
+ 
+     RefPtr player = m_player.get();
+@@ -4298,7 +4310,9 @@ void MediaPlayerPrivateGStreamer::managePlayerSuspend()
+     });
+ 
+     bool muted = isMuted();
+-    bool shouldBeSuspended = (player && player->isVideoPlayer()) && muted && !m_isVisibleInViewport && !allowPlaybackOfInvisibleVideos;
++    // A media stream is never suspended. But its pipeline is made before the stream is known, and
++    // suspended then when the element is not laid out yet: see setPlaybinURL().
++    bool shouldBeSuspended = !isMediaStreamPlayer() && (player && player->isVideoPlayer()) && muted && !m_isVisibleInViewport && !allowPlaybackOfInvisibleVideos;
+     GST_INFO_OBJECT(m_pipeline.get(), "%s %s player %svisible in viewport", muted ? "Muted" : "Un-muted", (player && player->isVideoPlayer()) ? "video" : "audio", m_isVisibleInViewport ? "" : "not ");
+ 
+     if (shouldBeSuspended && !isSuspended()) {
+diff --git a/Source/WebCore/platform/mediastream/gstreamer/GStreamerAudioRTPPacketizer.cpp b/Source/WebCore/platform/mediastream/gstreamer/GStreamerAudioRTPPacketizer.cpp
+index 1fcdbaf8..75b1c238 100644
+--- a/Source/WebCore/platform/mediastream/gstreamer/GStreamerAudioRTPPacketizer.cpp
++++ b/Source/WebCore/platform/mediastream/gstreamer/GStreamerAudioRTPPacketizer.cpp
+@@ -25,6 +25,7 @@
+ #include "ContextDestructionObserverInlines.h"
+ #include "GStreamerCommon.h"
+ #include "GStreamerRegistryScanner.h"
++#include <gst/audio/audio.h>
+ #include <gst/rtp/rtp.h>
+ #include <wtf/text/MakeString.h>
+ #include <wtf/text/StringToIntegerConversion.h>
+@@ -155,7 +156,26 @@ GStreamerAudioRTPPacketizer::GStreamerAudioRTPPacketizer(GRefPtr<GstCaps>&& inpu
+     g_object_set(m_inputCapsFilter.get(), "caps", inputCaps.get(), nullptr);
+ 
+     gst_bin_add_many(GST_BIN_CAST(m_bin.get()), m_audioconvert.get(), m_audioresample.get(), m_inputCapsFilter.get(), nullptr);
+-    gst_element_link_many(m_inputQueue.get(), m_audioconvert.get(), m_audioresample.get(), m_inputCapsFilter.get(), m_encoder.get(), m_payloader.get(), m_capsFilter.get(), m_outputQueue.get(), m_valve.get(), nullptr);
++
++    // How loud it is, for the packets' ssrc-audio-level (RFC 6464): the offer promises it, and the
++    // extension writes nothing without this measure. A media server chooses whom to forward in a
++    // group by it: with no level nobody hears this end.
++    GRefPtr<GstElement> lastInput = m_inputCapsFilter;
++    if (auto* level = makeGStreamerElement("level"_s)) {
++        g_object_set(level, "audio-level-meta", TRUE, "post-messages", FALSE, nullptr);
++        gst_bin_add(GST_BIN_CAST(m_bin.get()), level);
++        gst_element_link(m_inputCapsFilter.get(), level);
++        // It leaves the voice flag to somebody else: louder than a quiet room (-50 dBov) is a voice.
++        GRefPtr levelPad = adoptGRef(gst_element_get_static_pad(level, "src"));
++        gst_pad_add_probe(levelPad.get(), GST_PAD_PROBE_TYPE_BUFFER, [](GstPad*, GstPadProbeInfo* info, gpointer) -> GstPadProbeReturn {
++            if (auto* meta = gst_buffer_get_audio_level_meta(GST_PAD_PROBE_INFO_BUFFER(info)))
++                meta->voice_activity = meta->level < 50;
++            return GST_PAD_PROBE_OK;
++        }, nullptr, nullptr);
++        lastInput = level;
++    }
++    gst_element_link_many(m_inputQueue.get(), m_audioconvert.get(), m_audioresample.get(), m_inputCapsFilter.get(), nullptr);
++    gst_element_link_many(lastInput.get(), m_encoder.get(), m_payloader.get(), m_capsFilter.get(), m_outputQueue.get(), m_valve.get(), nullptr);
+ }
+ 
+ #undef GST_CAT_DEFAULT
+diff --git a/Source/WebCore/platform/mediastream/gstreamer/GStreamerCapturer.cpp b/Source/WebCore/platform/mediastream/gstreamer/GStreamerCapturer.cpp
+index edd9a534..474e27bb 100644
+--- a/Source/WebCore/platform/mediastream/gstreamer/GStreamerCapturer.cpp
++++ b/Source/WebCore/platform/mediastream/gstreamer/GStreamerCapturer.cpp
+@@ -147,6 +147,12 @@ void GStreamerCapturer::forEachObserver(NOESCAPE const Function<void(GStreamerCa
+ 
+ GstElement* GStreamerCapturer::createSource() WTF_IGNORES_THREAD_SAFETY_ANALYSIS
+ {
++#if OS(PEOS)
++    if (m_pipewireDevice) {
++        m_src = makeElement("peosscreensrc"_s);
++        g_object_set(m_src.get(), "region", m_pipewireDevice->objectId(), nullptr);
++    } else
++#endif
+     if (m_pipewireDevice) {
+         m_src = makeElement("pipewiresrc");
+         ASSERT(m_src);
+@@ -164,7 +170,7 @@ GstElement* GStreamerCapturer::createSource() WTF_IGNORES_THREAD_SAFETY_ANALYSIS
+ 
+     GST_DEBUG_OBJECT(m_pipeline.get(), "Source element created: %" GST_PTR_FORMAT " (factory: %" GST_PTR_FORMAT ")", m_src.get(), gst_element_get_factory(m_src.get()));
+ 
+-    if (gstElementFactoryEquals(m_src.get(), "pipewiresrc"_s)) {
++    if (m_pipewireDevice) {
+         GRefPtr srcPad = adoptGRef(gst_element_get_static_pad(m_src.get(), "src"));
+         m_pipewireProbe = PadProbeHandle<GStreamerCapturer>::create(*this, WTF::move(srcPad), GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM, [](const auto& self, const auto&, auto info) -> GstPadProbeReturn {
+             auto event = gst_pad_probe_info_get_event(info);
+diff --git a/Source/WebCore/platform/mediastream/gstreamer/GStreamerDisplayCaptureDeviceManager.cpp b/Source/WebCore/platform/mediastream/gstreamer/GStreamerDisplayCaptureDeviceManager.cpp
+index 161bc4e1..df54e723 100644
+--- a/Source/WebCore/platform/mediastream/gstreamer/GStreamerDisplayCaptureDeviceManager.cpp
++++ b/Source/WebCore/platform/mediastream/gstreamer/GStreamerDisplayCaptureDeviceManager.cpp
+@@ -27,6 +27,7 @@
+ #include "GStreamerVideoCaptureSource.h"
+ #include "PipeWireCaptureDevice.h"
+ #include <wtf/UUID.h>
++#include <wtf/text/StringToIntegerConversion.h>
+ #include <wtf/glib/GMallocString.h>
+ #include <wtf/glib/GUniquePtr.h>
+ #include <wtf/text/MakeString.h>
+@@ -66,6 +67,18 @@ CaptureSourceOrError GStreamerDisplayCaptureDeviceManager::createDisplayCaptureS
+         return GStreamerVideoCaptureSource::createPipewireSource(WTF::move(pipewireCaptureDevice), WTF::move(hashSalts), constraints);
+     }
+ 
++#if OS(PEOS)
++    // The app asks the user and puts the pictures in a shared memory: once allowed the device's
++    // identifier has its number ("peos-screen:N"). Before that this only says a screen can be had.
++    uint32_t region = 0;
++    if (auto identifier = device.persistentId(); identifier.startsWith("peos-screen:"_s))
++        region = parseInteger<uint32_t>(StringView(identifier).substring(12)).value_or(0);
++    PipeWireNodeData peosNode { region };
++    peosNode.caps = adoptGRef(gst_caps_new_empty_simple("video/x-raw"));
++    PipeWireCaptureDevice peosDevice { peosNode, device.persistentId(), device.type(), device.label(), device.groupId() };
++    return GStreamerVideoCaptureSource::createPipewireSource(WTF::move(peosDevice), WTF::move(hashSalts), constraints);
++#endif
++
+     if (!m_portal)
+         m_portal = DesktopPortalScreenCast::create();
+     if (!m_portal)
 diff --git a/Source/WebCore/platform/mediastream/gstreamer/GStreamerIncomingTrackProcessor.cpp b/Source/WebCore/platform/mediastream/gstreamer/GStreamerIncomingTrackProcessor.cpp
 index 9310c1b3..976865c7 100644
 --- a/Source/WebCore/platform/mediastream/gstreamer/GStreamerIncomingTrackProcessor.cpp
@@ -2430,10 +2594,64 @@ index 10811a76..c3294574 100644
      void trackReady();
      void trackHasReceivedFirstPacket();
 diff --git a/Source/WebCore/platform/mediastream/gstreamer/GStreamerMediaStreamSource.cpp b/Source/WebCore/platform/mediastream/gstreamer/GStreamerMediaStreamSource.cpp
-index d35ac8e9..3382db4d 100644
+index d35ac8e9..883b5915 100644
 --- a/Source/WebCore/platform/mediastream/gstreamer/GStreamerMediaStreamSource.cpp
 +++ b/Source/WebCore/platform/mediastream/gstreamer/GStreamerMediaStreamSource.cpp
-@@ -1162,6 +1162,14 @@ static void webkitMediaStreamSrcDispose(GObject* object)
+@@ -180,6 +180,12 @@ public:
+             return;
+ 
+         ASSERT(m_track->type() == newTrack->type());
++        {
++            // The track before may have ended: this one has not.
++            Locker locker { m_eosLock };
++            m_eosPending = false;
++            m_isEnded = false;
++        }
+         m_track = WTF::move(newTrack);
+         startObserving();
+     }
+@@ -424,6 +430,11 @@ public:
+         GST_DEBUG_OBJECT(m_src.get(), "Source stopped");
+         stopObserving();
+ 
++        if (auto parent = m_parent.get()) {
++            if (staysOpen(parent.get()))
++                return;
++        }
++
+         {
+             auto locker = GstObjectLocker(m_src.get());
+             if (GST_STATE(m_src.get()) < GST_STATE_PAUSED)
+@@ -569,6 +580,8 @@ public:
+ 
+     bool isEnded() const { return m_isEnded; }
+ 
++    static bool staysOpen(GstElement*);
++
+     GstStream* stream() const { return m_stream.get(); }
+ 
+     void updateFirstVideoSampleSeenFlag();
+@@ -937,6 +950,7 @@ struct _WebKitMediaStreamSrcPrivate {
+     Atomic<unsigned> videoPadCounter;
+     unsigned groupId;
+     bool firstVideoSampleSeen { false };
++    std::atomic<bool> staysOpen { false };
+     Vector<RefPtr<PadProbeHandle<PadProbeData>>> probes;
+     Vector<RefPtr<PadProbeData>> probeData;
+ };
+@@ -947,6 +961,11 @@ enum {
+     WEBKIT_MEDIASTREAM_SRC_PROP_LAST
+ };
+ 
++bool InternalSource::staysOpen(GstElement* parent)
++{
++    return WEBKIT_MEDIA_STREAM_SRC_CAST(parent)->priv->staysOpen;
++}
++
+ void InternalSource::updateFirstVideoSampleSeenFlag()
+ {
+     auto parent = m_parent.get();
+@@ -1162,6 +1181,14 @@ static void webkitMediaStreamSrcDispose(GObject* object)
  {
      auto self = WEBKIT_MEDIA_STREAM_SRC_CAST(object);
  
@@ -2448,8 +2666,33 @@ index d35ac8e9..3382db4d 100644
      GST_DEBUG_OBJECT(self, "Disposing");
      callOnMainThreadAndWait([self] {
          auto priv = self->priv;
+@@ -1451,6 +1478,11 @@ void webkitMediaStreamSrcAddTrack(WebKitMediaStreamSrc* self, MediaStreamTrackPr
+     gst_element_sync_state_with_parent(element);
+ }
+ 
++void webkitMediaStreamSrcSetStaysOpen(WebKitMediaStreamSrc* self)
++{
++    self->priv->staysOpen = true;
++}
++
+ void webkitMediaStreamSrcReplaceTrack(WebKitMediaStreamSrc* self, RefPtr<MediaStreamTrackPrivate>&& newTrack)
+ {
+     ASSERT(!self->priv->sources.isEmpty());
+diff --git a/Source/WebCore/platform/mediastream/gstreamer/GStreamerMediaStreamSource.h b/Source/WebCore/platform/mediastream/gstreamer/GStreamerMediaStreamSource.h
+index 84267174..0f2aee93 100644
+--- a/Source/WebCore/platform/mediastream/gstreamer/GStreamerMediaStreamSource.h
++++ b/Source/WebCore/platform/mediastream/gstreamer/GStreamerMediaStreamSource.h
+@@ -55,6 +55,8 @@ GstElement* webkitMediaStreamSrcNew();
+ void webkitMediaStreamSrcSetStream(WebKitMediaStreamSrc*, WebCore::MediaStreamPrivate*, bool isVideoPlayer);
+ void webkitMediaStreamSrcAddTrack(WebKitMediaStreamSrc*, WebCore::MediaStreamTrackPrivate*, bool consumerIsVideoPlayer = false);
+ void webkitMediaStreamSrcReplaceTrack(WebKitMediaStreamSrc*, WTF::RefPtr<WebCore::MediaStreamTrackPrivate>&&);
++// Its end-of-stream never goes downstream when its track ends (another may take its place).
++void webkitMediaStreamSrcSetStaysOpen(WebKitMediaStreamSrc*);
+ void webkitMediaStreamSrcConfigureAudioTracks(WebKitMediaStreamSrc*, float volume, bool isMuted, bool isPlaying);
+ bool webkitMediaStreamSrcSignalEndOfStream(WebKitMediaStreamSrc*);
+ bool webkitMediaStreamSrcHasPrerolled(WebKitMediaStreamSrc*);
 diff --git a/Source/WebCore/platform/mediastream/gstreamer/GStreamerRTPPacketizer.cpp b/Source/WebCore/platform/mediastream/gstreamer/GStreamerRTPPacketizer.cpp
-index eedaea91..038543e6 100644
+index eedaea91..9f8a8a23 100644
 --- a/Source/WebCore/platform/mediastream/gstreamer/GStreamerRTPPacketizer.cpp
 +++ b/Source/WebCore/platform/mediastream/gstreamer/GStreamerRTPPacketizer.cpp
 @@ -23,6 +23,7 @@
@@ -2460,7 +2703,7 @@ index eedaea91..038543e6 100644
  #include "GStreamerWebRTCCommon.h"
  #include <gst/rtp/rtp.h>
  #include <wtf/PrintStream.h>
-@@ -116,6 +117,22 @@ void GStreamerRTPPacketizer::configureExtensions()
+@@ -116,6 +117,41 @@ void GStreamerRTPPacketizer::configureExtensions()
      g_signal_emit_by_name(m_payloader.get(), "add-extension", extension.get());
  }
  
@@ -2480,27 +2723,34 @@ index eedaea91..038543e6 100644
 +    GStreamerRtpTransformBackend::installProbe(pad.get(), G_OBJECT(sender), WTF::move(stream));
 +}
 +
- void GStreamerRTPPacketizer::ensureMidExtension(const String& mid)
- {
-     if (!gst_check_version(1, 24, 0)) {
-@@ -151,9 +168,24 @@ void GStreamerRTPPacketizer::ensureMidExtension(const String& mid)
-     if (m_midExtension)
-         return;
- 
-+    // The identifier is the one the description has for it, or the peer reads another extension.
-+    unsigned identifier = totalExtensions + 1;
++// The identifier the description has for an extension.
++std::optional<unsigned> GStreamerRTPPacketizer::extensionIdentifier(StringView wantedURI) const
++{
++    std::optional<unsigned> identifier;
 +    if (auto parameters = rtpParameters()) {
 +        gstStructureForeach(parameters.get(), [&](auto id, const auto value) -> bool {
 +            auto name = gstIdToString(id);
 +            if (!name.startsWith("extmap-"_s))
 +                return true;
 +            const GValue* uri = GST_VALUE_HOLDS_ARRAY(value) ? gst_value_array_get_value(value, 1) : value;
-+            if (!uri || !G_VALUE_HOLDS_STRING(uri) || StringView::fromLatin1(g_value_get_string(uri)) != midURI)
++            if (!uri || !G_VALUE_HOLDS_STRING(uri) || StringView::fromLatin1(g_value_get_string(uri)) != wantedURI)
 +                return true;
-+            identifier = WTF::parseInteger<unsigned>(name.substring(7)).value_or(identifier);
++            identifier = WTF::parseInteger<unsigned>(name.substring(7));
 +            return false;
 +        });
 +    }
++    return identifier;
++}
++
+ void GStreamerRTPPacketizer::ensureMidExtension(const String& mid)
+ {
+     if (!gst_check_version(1, 24, 0)) {
+@@ -151,9 +187,12 @@ void GStreamerRTPPacketizer::ensureMidExtension(const String& mid)
+     if (m_midExtension)
+         return;
+ 
++    // The identifier is the one the description has for it, or the peer reads another extension.
++    unsigned identifier = extensionIdentifier(midURI).value_or(totalExtensions + 1);
 +
      GST_DEBUG_OBJECT(m_bin.get(), "Adding mid extension for mid %s", mid.ascii().data());
      m_midExtension = adoptGRef(gst_rtp_header_extension_create_from_uri(GST_RTP_HDREXT_BASE "sdes:mid"));
@@ -2510,23 +2760,58 @@ index eedaea91..038543e6 100644
      g_object_set(m_midExtension.get(), "mid", mid.utf8().data(), nullptr);
      g_signal_emit_by_name(m_payloader.get(), "add-extension", m_midExtension.get());
 diff --git a/Source/WebCore/platform/mediastream/gstreamer/GStreamerRTPPacketizer.h b/Source/WebCore/platform/mediastream/gstreamer/GStreamerRTPPacketizer.h
-index 1207da73..4bf9b308 100644
+index 1207da73..6cbea0dd 100644
 --- a/Source/WebCore/platform/mediastream/gstreamer/GStreamerRTPPacketizer.h
 +++ b/Source/WebCore/platform/mediastream/gstreamer/GStreamerRTPPacketizer.h
-@@ -42,6 +42,8 @@ public:
+@@ -42,6 +42,9 @@ public:
  
      void configureExtensions();
      void ensureMidExtension(const String&);
++    std::optional<unsigned> extensionIdentifier(StringView uri) const;
 +    // The encoded frames go through the sender's transform, if the page gives it one.
 +    void setSender(GstWebRTCRTPSender*);
  
      String rtpStreamId() const;
      std::optional<int> payloadType() const;
+diff --git a/Source/WebCore/platform/mediastream/gstreamer/GStreamerVideoRTPPacketizer.cpp b/Source/WebCore/platform/mediastream/gstreamer/GStreamerVideoRTPPacketizer.cpp
+index fb58f899..b052292c 100644
+--- a/Source/WebCore/platform/mediastream/gstreamer/GStreamerVideoRTPPacketizer.cpp
++++ b/Source/WebCore/platform/mediastream/gstreamer/GStreamerVideoRTPPacketizer.cpp
+@@ -173,10 +173,15 @@ GStreamerVideoRTPPacketizer::GStreamerVideoRTPPacketizer(GRefPtr<GstElement>&& e
+         g_signal_emit_by_name(m_payloader.get(), "add-extension", extension.get());
+     }
+ 
+-    GRefPtr extension = adoptGRef(gst_rtp_header_extension_create_from_uri(GST_RTP_HDREXT_BASE "sdes:mid"));
+-    lastIdentifier++;
+-    gst_rtp_header_extension_set_id(extension.get(), lastIdentifier);
+-    g_signal_emit_by_name(m_payloader.get(), "add-extension", extension.get());
++    // With an identifier in the caps ensureMidExtension() makes it, with that one: another here, with
++    // an identifier the peer does not know, left the one it reads empty ("no mid to write"), and the
++    // pictures were taken for another m-line's.
++    if (!extensionIdentifier(StringView::fromLatin1(GST_RTP_HDREXT_BASE "sdes:mid"))) {
++        GRefPtr extension = adoptGRef(gst_rtp_header_extension_create_from_uri(GST_RTP_HDREXT_BASE "sdes:mid"));
++        lastIdentifier++;
++        gst_rtp_header_extension_set_id(extension.get(), lastIdentifier);
++        g_signal_emit_by_name(m_payloader.get(), "add-extension", extension.get());
++    }
+ 
+     // TODO: Repaired stream-id extension?
+ 
 diff --git a/Source/WebCore/platform/mediastream/gstreamer/RealtimeOutgoingMediaSourceGStreamer.cpp b/Source/WebCore/platform/mediastream/gstreamer/RealtimeOutgoingMediaSourceGStreamer.cpp
-index 99473dc0..1ef74a38 100644
+index 99473dc0..22f6b68f 100644
 --- a/Source/WebCore/platform/mediastream/gstreamer/RealtimeOutgoingMediaSourceGStreamer.cpp
 +++ b/Source/WebCore/platform/mediastream/gstreamer/RealtimeOutgoingMediaSourceGStreamer.cpp
-@@ -123,6 +123,9 @@ GRefPtr<GstCaps> RealtimeOutgoingMediaSourceGStreamer::rtpCaps() const
+@@ -51,6 +51,9 @@ RealtimeOutgoingMediaSourceGStreamer::RealtimeOutgoingMediaSourceGStreamer(Type
+     m_track = track.privateTrack();
+     m_muted = m_track->muted();
+     m_outgoingSource = webkitMediaStreamSrcNew();
++    // The end of a track is not the end of the call: the voice and the pictures share one funnel,
++    // and a camera turned off ended the microphone too.
++    webkitMediaStreamSrcSetStaysOpen(WEBKIT_MEDIA_STREAM_SRC_CAST(m_outgoingSource.get()));
+     GST_DEBUG_OBJECT(m_bin.get(), "Created outgoing source %" GST_PTR_FORMAT, m_outgoingSource.get());
+     gst_bin_add(GST_BIN_CAST(m_bin.get()), m_outgoingSource.get());
+     webkitMediaStreamSrcAddTrack(WEBKIT_MEDIA_STREAM_SRC(m_outgoingSource.get()), m_track.get());
+@@ -123,6 +126,9 @@ GRefPtr<GstCaps> RealtimeOutgoingMediaSourceGStreamer::rtpCaps() const
  
  void RealtimeOutgoingMediaSourceGStreamer::start()
  {
@@ -2536,7 +2821,43 @@ index 99473dc0..1ef74a38 100644
      if (!m_isStopped) {
          GST_DEBUG_OBJECT(m_bin.get(), "Source already started");
          return;
-@@ -276,6 +279,8 @@ void RealtimeOutgoingMediaSourceGStreamer::setSinkPad(GRefPtr<GstPad>&& pad)
+@@ -178,19 +184,22 @@ void RealtimeOutgoingMediaSourceGStreamer::stopOutgoingSource(StoppedCallback&&
+     data->callback = WTF::move(callback);
+ 
+     GRefPtr pad = adoptGRef(gst_element_get_static_pad(m_inputSelector.get(), "src"));
+-    gst_pad_add_probe(pad.get(), GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM, reinterpret_cast<GstPadProbeCallback>(+[](GstPad*, GstPadProbeInfo* info, gpointer userData) -> GstPadProbeReturn {
++    gst_pad_add_probe(pad.get(), GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM, reinterpret_cast<GstPadProbeCallback>(+[](GstPad* pad, GstPadProbeInfo* info, gpointer userData) -> GstPadProbeReturn {
+         auto event = GST_PAD_PROBE_INFO_EVENT(info);
+         if (GST_EVENT_TYPE(event) != GST_EVENT_EOS)
+             return GST_PAD_PROBE_OK;
+ 
++        // It ends here: past the funnel it would end the connection's other tracks.
+         auto data = reinterpret_cast<ProbeData*>(userData);
++        auto callback = WTF::move(data->callback);
+         auto self = data->source.get();
++        gst_pad_remove_probe(pad, GST_PAD_PROBE_INFO_ID(info));
+         if (!self) {
+-            data->callback();
+-            return GST_PAD_PROBE_REMOVE;
++            callback();
++            return GST_PAD_PROBE_DROP;
+         }
+ 
+-        callOnMainThread([weakSelf = WTF::move(self), callback = WTF::move(data->callback)] {
++        callOnMainThread([weakSelf = WTF::move(self), callback = WTF::move(callback)] {
+             auto self = weakSelf.get();
+             if (!self) {
+                 callback();
+@@ -199,7 +208,7 @@ void RealtimeOutgoingMediaSourceGStreamer::stopOutgoingSource(StoppedCallback&&
+             self->removeOutgoingSource();
+             callback();
+         });
+-        return GST_PAD_PROBE_REMOVE;
++        return GST_PAD_PROBE_DROP;
+     }), data, reinterpret_cast<GDestroyNotify>(destroyProbeData));
+ 
+     if (WEBKIT_IS_MEDIA_STREAM_SRC(m_outgoingSource.get()))
+@@ -276,6 +285,8 @@ void RealtimeOutgoingMediaSourceGStreamer::setSinkPad(GRefPtr<GstPad>&& pad)
          source->codecPreferencesChanged();
      }), this);
      g_object_get(m_transceiver.get(), "sender", &m_sender.outPtr(), nullptr);
@@ -2545,7 +2866,7 @@ index 99473dc0..1ef74a38 100644
  
      checkMid();
      g_signal_connect_swapped(m_transceiver.get(), "notify::mid", G_CALLBACK(+[](RealtimeOutgoingMediaSourceGStreamer* source) {
-@@ -291,10 +296,15 @@ void RealtimeOutgoingMediaSourceGStreamer::checkMid()
+@@ -291,10 +302,15 @@ void RealtimeOutgoingMediaSourceGStreamer::checkMid()
      if (!mid)
          return;
  
@@ -2563,7 +2884,7 @@ index 99473dc0..1ef74a38 100644
      for (auto& packetizer : m_packetizers)
          packetizer->ensureMidExtension(m_mid);
  
-@@ -379,6 +389,9 @@ void RealtimeOutgoingMediaSourceGStreamer::codecPreferencesChanged()
+@@ -379,6 +395,9 @@ void RealtimeOutgoingMediaSourceGStreamer::codecPreferencesChanged()
  
  void RealtimeOutgoingMediaSourceGStreamer::replaceTrack(const RefPtr<MediaStreamTrack>& newTrack)
  {
@@ -2573,7 +2894,53 @@ index 99473dc0..1ef74a38 100644
      if (m_track)
          m_track->removeObserver(*this);
  
-@@ -512,6 +525,8 @@ bool RealtimeOutgoingMediaSourceGStreamer::linkPacketizer(RefPtr<GStreamerRTPPac
+@@ -395,6 +414,9 @@ void RealtimeOutgoingMediaSourceGStreamer::replaceTrack(const RefPtr<MediaStream
+         }
+     } else if (trackPrivate) {
+         m_outgoingSource = webkitMediaStreamSrcNew();
++        // The end of a track is not the end of the call: the voice and the pictures share one funnel,
++        // and a camera turned off ended the microphone too.
++        webkitMediaStreamSrcSetStaysOpen(WEBKIT_MEDIA_STREAM_SRC_CAST(m_outgoingSource.get()));
+         gst_bin_add(GST_BIN_CAST(m_bin.get()), m_outgoingSource.get());
+         webkitMediaStreamSrcAddTrack(WEBKIT_MEDIA_STREAM_SRC_CAST(m_outgoingSource.get()), trackPrivate.get());
+         gst_element_link(m_outgoingSource.get(), m_inputSelector.get());
+@@ -406,31 +428,10 @@ void RealtimeOutgoingMediaSourceGStreamer::replaceTrack(const RefPtr<MediaStream
+     RELEASE_ASSERT(activePad);
+     g_object_set(m_inputSelector.get(), "active-pad", activePad.get(), nullptr);
+ 
+-    if (m_transceiver) {
+-        GRefPtr<GstCaps> caps;
+-        g_object_get(m_transceiver.get(), "codec-preferences", &caps.outPtr(), nullptr);
+-
+-        m_pendingTrackId = trackPrivate ? trackPrivate->id() : emptyString();
+-        GRefPtr newCaps = adoptGRef(gst_caps_make_writable(caps.leakRef()));
+-        gst_caps_map_in_place(newCaps.get(), [](auto*, auto* structure, gpointer userData) -> gboolean {
+-            if (!gst_structure_has_field_typed(structure, "a-msid", G_TYPE_STRING)) [[unlikely]]
+-                return TRUE;
+-
+-            auto self = static_cast<RealtimeOutgoingMediaSourceGStreamer*>(userData);
+-            if (self->m_pendingTrackId.isEmpty())
+-                gst_structure_remove_field(structure, "a-msid");
+-            else {
+-                auto newMsid = makeString(self->m_mediaStreamId, ' ', self->m_pendingTrackId);
+-                gst_structure_set(structure, "a-msid", G_TYPE_STRING, newMsid.utf8().data(), nullptr);
+-            }
+-
+-            return TRUE;
+-        }, this);
+-        g_object_freeze_notify(G_OBJECT(m_transceiver.get()));
+-        g_object_set(m_transceiver.get(), "codec-preferences", newCaps.get(), nullptr);
+-        m_pendingTrackId = emptyString();
+-        g_object_thaw_notify(G_OBJECT(m_transceiver.get()));
+-    }
++    // The m-line keeps its a=msid: what flows has the first track's in its caps, and with another
++    // one in the codec preferences webrtcbin refused every offer from here on ("Caps negotiation
++    // on pad sink_N failed against codec preferences"): changing microphone ended the call's voice.
++    // The far end does not see a replaced track, https://w3c.github.io/webrtc-pc/#dom-rtcrtpsender-replacetrack
+ 
+     if (!newTrack) {
+         m_isStopped = true;
+@@ -512,6 +513,8 @@ bool RealtimeOutgoingMediaSourceGStreamer::linkPacketizer(RefPtr<GStreamerRTPPac
          gst_bin_remove(GST_BIN_CAST(m_bin.get()), packetizerBin);
          return false;
      }
@@ -2582,7 +2949,7 @@ index 99473dc0..1ef74a38 100644
      m_packetizers.append(WTF::move(packetizer));
      return true;
  }
-@@ -644,6 +659,12 @@ bool RealtimeOutgoingMediaSourceGStreamer::configurePacketizers(GRefPtr<GstCaps>
+@@ -644,6 +647,12 @@ bool RealtimeOutgoingMediaSourceGStreamer::configurePacketizers(GRefPtr<GstCaps>
          gst_structure_set(structure, extensionIdentifier.ascii().data(), G_TYPE_STRING, GST_RTP_HDREXT_BASE "sdes:mid", nullptr);
      }
  
@@ -2595,7 +2962,7 @@ index 99473dc0..1ef74a38 100644
      GST_DEBUG_OBJECT(m_bin.get(), "Setting RTP funnel caps to %" GST_PTR_FORMAT, rtpCaps.get());
      g_object_set(m_rtpCapsfilter.get(), "caps", rtpCaps.get(), nullptr);
      return true;
-@@ -740,39 +761,47 @@ void RealtimeOutgoingMediaSourceGStreamer::stopUpdatingStats()
+@@ -740,39 +749,47 @@ void RealtimeOutgoingMediaSourceGStreamer::stopUpdatingStats()
  
  void RealtimeOutgoingMediaSourceGStreamer::teardown()
  {
@@ -2667,7 +3034,7 @@ index 99473dc0..1ef74a38 100644
  
  RealtimeMediaSource::Type RealtimeOutgoingMediaSourceGStreamer::type() const
 diff --git a/Source/WebCore/platform/mediastream/gstreamer/RealtimeOutgoingMediaSourceGStreamer.h b/Source/WebCore/platform/mediastream/gstreamer/RealtimeOutgoingMediaSourceGStreamer.h
-index 73ef2cad..89c91ab6 100644
+index 73ef2cad..8a668034 100644
 --- a/Source/WebCore/platform/mediastream/gstreamer/RealtimeOutgoingMediaSourceGStreamer.h
 +++ b/Source/WebCore/platform/mediastream/gstreamer/RealtimeOutgoingMediaSourceGStreamer.h
 @@ -54,6 +54,7 @@ public:
@@ -2678,6 +3045,14 @@ index 73ef2cad..89c91ab6 100644
  
      GRefPtr<GstWebRTCRTPSender> sender() const { return m_sender; }
      GRefPtr<GstElement> bin() const { return m_bin; }
+@@ -155,7 +156,6 @@ private:
+ 
+     RefPtr<GStreamerRTPPacketizer> getPacketizerForRid(const String&);
+ 
+-    String m_pendingTrackId { emptyString() };
+ };
+ 
+ } // namespace WebCore
 diff --git a/Source/WebKit/NetworkProcess/soup/NetworkProcessSoup.cpp b/Source/WebKit/NetworkProcess/soup/NetworkProcessSoup.cpp
 index 00a23cd5..8d356288 100644
 --- a/Source/WebKit/NetworkProcess/soup/NetworkProcessSoup.cpp
@@ -2780,6 +3155,85 @@ index 298508fc..1d476f08 100644
 +
      // FIXME: Expose API for MediaSession when the feature is officially non-experimental.
  }
+ 
+diff --git a/Source/WebKit/UIProcess/API/glib/WebKitUserMediaPermissionRequest.cpp b/Source/WebKit/UIProcess/API/glib/WebKitUserMediaPermissionRequest.cpp
+index a9ffeec6..e82cb04a 100644
+--- a/Source/WebKit/UIProcess/API/glib/WebKitUserMediaPermissionRequest.cpp
++++ b/Source/WebKit/UIProcess/API/glib/WebKitUserMediaPermissionRequest.cpp
+@@ -85,6 +85,27 @@ static void webkitUserMediaPermissionRequestAllow(WebKitPermissionRequest* reque
+     priv->request->allow(audioDevice, videoDevice);
+ }
+ 
++/**
++ * webkit_user_media_permission_request_allow_screen:
++ * @request: a #WebKitUserMediaPermissionRequest for a display device
++ * @identifier: what the page's process opens ("peos-screen:N", N the shared memory's number)
++ * @name: the name of what is shared, the track's label
++ *
++ * PeOS: allow the request with what the user chose.
++ */
++void webkit_user_media_permission_request_allow_screen(WebKitUserMediaPermissionRequest* request, const char* identifier, const char* name)
++{
++    g_return_if_fail(WEBKIT_IS_USER_MEDIA_PERMISSION_REQUEST(request));
++
++    if (request->priv->madeDecision)
++        return;
++
++    WebCore::CaptureDevice device(String::fromUTF8(identifier), WebCore::CaptureDevice::DeviceType::Screen, String::fromUTF8(name));
++    device.setEnabled(true);
++    request->priv->request->setEligibleVideoDevices({ WTF::move(device) });
++    webkitUserMediaPermissionRequestAllow(WEBKIT_PERMISSION_REQUEST(request));
++}
++
+ static void webkitUserMediaPermissionRequestDeny(WebKitPermissionRequest* request)
+ {
+     ASSERT(WEBKIT_IS_USER_MEDIA_PERMISSION_REQUEST(request));
+diff --git a/Source/WebKit/UIProcess/API/glib/WebKitUserMediaPermissionRequest.h.in b/Source/WebKit/UIProcess/API/glib/WebKitUserMediaPermissionRequest.h.in
+index 39594915..52c2cf8e 100644
+--- a/Source/WebKit/UIProcess/API/glib/WebKitUserMediaPermissionRequest.h.in
++++ b/Source/WebKit/UIProcess/API/glib/WebKitUserMediaPermissionRequest.h.in
+@@ -56,6 +56,11 @@ webkit_user_media_permission_is_for_video_device (WebKitUserMediaPermissionReque
+ WEBKIT_API gboolean
+ webkit_user_media_permission_is_for_display_device (WebKitUserMediaPermissionRequest *request);
+ 
++WEBKIT_API void
++webkit_user_media_permission_request_allow_screen  (WebKitUserMediaPermissionRequest *request,
++                                                    const char                       *identifier,
++                                                    const char                       *name);
++
+ G_END_DECLS
+ 
+ #endif
+diff --git a/Source/WebKit/UIProcess/API/glib/WebKitWebView.cpp b/Source/WebKit/UIProcess/API/glib/WebKitWebView.cpp
+index 19eeb59d..0567afc0 100644
+--- a/Source/WebKit/UIProcess/API/glib/WebKitWebView.cpp
++++ b/Source/WebKit/UIProcess/API/glib/WebKitWebView.cpp
+@@ -523,20 +523,13 @@ void webkitWebViewIsPlayingAudioChanged(WebKitWebView* webView)
+     g_object_notify_by_pspec(G_OBJECT(webView), sObjProperties[PROP_IS_PLAYING_AUDIO]);
+ }
+ 
+-void webkitWebViewMediaCaptureStateDidChange(WebKitWebView* webView, WebCore::MediaProducer::MediaStateFlags mediaStateFlags)
++void webkitWebViewMediaCaptureStateDidChange(WebKitWebView* webView, WebCore::MediaProducer::MediaStateFlags)
+ {
+-    if (mediaStateFlags.isEmpty()) {
+-        g_object_notify_by_pspec(G_OBJECT(webView), sObjProperties[PROP_CAMERA_CAPTURE_STATE]);
+-        g_object_notify_by_pspec(G_OBJECT(webView), sObjProperties[PROP_DISPLAY_CAPTURE_STATE]);
+-        g_object_notify_by_pspec(G_OBJECT(webView), sObjProperties[PROP_MICROPHONE_CAPTURE_STATE]);
+-        return;
+-    }
+-    if (mediaStateFlags.containsAny(WebCore::MediaProducer::MicrophoneCaptureMask))
+-        g_object_notify_by_pspec(G_OBJECT(webView), sObjProperties[PROP_MICROPHONE_CAPTURE_STATE]);
+-    if (mediaStateFlags.containsAny(WebCore::MediaProducer::VideoCaptureMask))
+-        g_object_notify_by_pspec(G_OBJECT(webView), sObjProperties[PROP_CAMERA_CAPTURE_STATE]);
+-    if (mediaStateFlags.containsAny(WebCore::MediaProducer::DisplayCaptureMask))
+-        g_object_notify_by_pspec(G_OBJECT(webView), sObjProperties[PROP_DISPLAY_CAPTURE_STATE]);
++    // All of them: what is not captured any more is not in the flags, and with another thing on
++    // (the microphone after the screen, a video that plays) nobody heard that it ended.
++    g_object_notify_by_pspec(G_OBJECT(webView), sObjProperties[PROP_CAMERA_CAPTURE_STATE]);
++    g_object_notify_by_pspec(G_OBJECT(webView), sObjProperties[PROP_DISPLAY_CAPTURE_STATE]);
++    g_object_notify_by_pspec(G_OBJECT(webView), sObjProperties[PROP_MICROPHONE_CAPTURE_STATE]);
+ }
+ 
  
 diff --git a/Source/WebKit/UIProcess/Launcher/glib/ProcessLauncherGLib.cpp b/Source/WebKit/UIProcess/Launcher/glib/ProcessLauncherGLib.cpp
 index b20208ab..5e3aaebc 100644
