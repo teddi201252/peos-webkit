@@ -4634,3 +4634,51 @@ index 73ef2cad..89c91ab6 100644
  
      GRefPtr<GstWebRTCRTPSender> sender() const { return m_sender; }
      GRefPtr<GstElement> bin() const { return m_bin; }
+diff --git a/Source/WebKit/WebProcess/WebPage/CoordinatedGraphics/NonCompositedFrameRenderer.cpp b/Source/WebKit/WebProcess/WebPage/CoordinatedGraphics/NonCompositedFrameRenderer.cpp
+index 73726e30..fc634716 100644
+--- a/Source/WebKit/WebProcess/WebPage/CoordinatedGraphics/NonCompositedFrameRenderer.cpp
++++ b/Source/WebKit/WebProcess/WebPage/CoordinatedGraphics/NonCompositedFrameRenderer.cpp
+@@ -177,6 +177,34 @@ bool NonCompositedFrameRenderer::canUpdateRendering() const
+     return !m_pendingNotifyFrame;
+ }
+ 
++#if ENABLE(DAMAGE_TRACKING)
++// The buffer to draw on is some frames old and its damage has what each of them changed, often
++// the same place: drawn once per rect, an area would be painted again for every buffer there is.
++// Two rects that overlap become one when that is no more to paint than the two.
++static Damage::Rects rectsToPaint(const Damage& damage)
++{
++    auto area = [](const IntRect& rect) { return static_cast<int64_t>(rect.width()) * rect.height(); };
++    auto rects = damage.rects();
++    for (size_t i = 0; i < rects.size();) {
++        bool united = false;
++        for (size_t j = i + 1; j < rects.size(); ++j) {
++            if (!rects[i].intersects(rects[j]))
++                continue;
++            auto both = unionRect(rects[i], rects[j]);
++            if (area(both) > area(rects[i]) + area(rects[j]))
++                continue;
++            rects[i] = both;
++            rects.removeAt(j);
++            united = true;
++            break;
++        }
++        // A bigger rect may now reach the ones before it.
++        i = united ? 0 : i + 1;
++    }
++    return rects;
++}
++#endif
++
+ void NonCompositedFrameRenderer::updateRendering()
+ {
+     invalidateRenderingUpdateRunLoopObserver();
+@@ -257,7 +285,7 @@ void NonCompositedFrameRenderer::updateRendering()
+                 clearPaint.setBlendMode(SkBlendMode::kSrc);
+             }
+ 
+-            for (const auto& rect : *renderTargetDamage) {
++            for (const auto& rect : rectsToPaint(*renderTargetDamage)) {
+                 auto scaledRect = rect;
+                 scaledRect.scale(1 / webPage->deviceScaleFactor());
+                 if (clearColor)
