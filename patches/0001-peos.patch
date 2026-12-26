@@ -1032,7 +1032,7 @@ index 0a99994f..ff3eab72 100644
  
      CheckedRef consumer = body().consumer();
 diff --git a/Source/WebCore/Modules/mediastream/gstreamer/GStreamerMediaEndpoint.cpp b/Source/WebCore/Modules/mediastream/gstreamer/GStreamerMediaEndpoint.cpp
-index f9dd520c..4a8fe25b 100644
+index f9dd520c..aa4c9676 100644
 --- a/Source/WebCore/Modules/mediastream/gstreamer/GStreamerMediaEndpoint.cpp
 +++ b/Source/WebCore/Modules/mediastream/gstreamer/GStreamerMediaEndpoint.cpp
 @@ -202,6 +202,11 @@ bool GStreamerMediaEndpoint::initializePipeline()
@@ -1059,8 +1059,34 @@ index f9dd520c..4a8fe25b 100644
  
      m_trackProcessors.clear();
      m_incomingDataChannels.clear();
-@@ -734,6 +740,9 @@ void GStreamerMediaEndpoint::linkOutgoingSources(GstSDPMessage* sdpMessage)
+@@ -730,10 +736,35 @@ void GStreamerMediaEndpoint::linkOutgoingSources(GstSDPMessage* sdpMessage)
+             auto allowedCaps = capsFromSDPMedia(media);
+             source->configure(WTF::move(allowedCaps));
+             if (!source->pad()) {
++                // A track taken back since the offer was made (a camera turned on and off at once): the
++                // m-line only receives now, webrtcbin gives no pad to those and made another m-line, with
++                // the same mid, and every offer failed from there on. It sends for as long as it takes to
++                // get its pad; then it is as any other line whose track was taken away.
++                GRefPtr<GstWebRTCRTPTransceiver> quietTransceiver;
++                GstWebRTCRTPTransceiverDirection quietDirection = GST_WEBRTC_RTP_TRANSCEIVER_DIRECTION_NONE;
++                forEachTransceiver(m_webrtcBin, [&](auto&& transceiver) -> bool {
++                    unsigned mLineIndex;
++                    GstWebRTCRTPTransceiverDirection direction;
++                    g_object_get(transceiver.get(), "mlineindex", &mLineIndex, "direction", &direction, nullptr);
++                    if (mLineIndex != i)
++                        return false;
++                    if (direction == GST_WEBRTC_RTP_TRANSCEIVER_DIRECTION_RECVONLY || direction == GST_WEBRTC_RTP_TRANSCEIVER_DIRECTION_INACTIVE) {
++                        quietTransceiver = transceiver;
++                        quietDirection = direction;
++                    }
++                    return true;
++                });
++                if (quietTransceiver)
++                    g_object_set(quietTransceiver.get(), "direction", GST_WEBRTC_RTP_TRANSCEIVER_DIRECTION_SENDRECV, nullptr);
+                 auto rtpCaps = source->rtpCaps();
                  auto sinkPad = requestPad(rtpCaps, source->mediaStreamID());
++                if (quietTransceiver)
++                    g_object_set(quietTransceiver.get(), "direction", quietDirection, nullptr);
                  source->setSinkPad(WTF::move(sinkPad));
              }
 +            // Before its first packet, which would go without it: webrtcbin tells it later.
@@ -1069,7 +1095,7 @@ index f9dd520c..4a8fe25b 100644
  
              auto& sinkPad = source->pad();
              if (gst_pad_is_linked(sinkPad.get())) [[unlikely]] {
-@@ -1228,7 +1237,11 @@ GRefPtr<GstPad> GStreamerMediaEndpoint::requestPad(const GRefPtr<GstCaps>& allow
+@@ -1228,7 +1259,11 @@ GRefPtr<GstPad> GStreamerMediaEndpoint::requestPad(const GRefPtr<GstCaps>& allow
  {
      GST_DEBUG_OBJECT(m_pipeline.get(), "Requesting sink pad for %" GST_PTR_FORMAT " and mediaStreamID %s", allowedCaps.get(), mediaStreamID.ascii().data());
      GRefPtr caps = adoptGRef(gst_caps_copy(allowedCaps.get()));
@@ -1082,7 +1108,7 @@ index f9dd520c..4a8fe25b 100644
      unsigned i = 0;
      while (i < gst_caps_get_size(caps.get())) {
          auto* structure = gst_caps_get_structure(caps.get(), i);
-@@ -1240,10 +1253,8 @@ GRefPtr<GstPad> GStreamerMediaEndpoint::requestPad(const GRefPtr<GstCaps>& allow
+@@ -1240,10 +1275,8 @@ GRefPtr<GstPad> GStreamerMediaEndpoint::requestPad(const GRefPtr<GstCaps>& allow
          if (auto encodingName = gstStructureGetString(structure, "encoding-name"_s))
              payloadType = payloadTypeForEncodingName(encodingName.span());
  
@@ -1095,7 +1121,7 @@ index f9dd520c..4a8fe25b 100644
          if (!payloadType) {
              GST_WARNING_OBJECT(m_pipeline.get(), "Payload type will not fit in SDP offer. Removing codec from preferences: %" GST_PTR_FORMAT, structure);
              gst_caps_remove_structure(caps.get(), i);
-@@ -1697,37 +1708,85 @@ void GStreamerMediaEndpoint::removeRemoteStream(GstPad*)
+@@ -1697,37 +1730,85 @@ void GStreamerMediaEndpoint::removeRemoteStream(GstPad*)
      notImplemented();
  }
  
@@ -1204,7 +1230,7 @@ index f9dd520c..4a8fe25b 100644
      return payloadType;
  }
  
-@@ -1826,12 +1885,14 @@ ExceptionOr<GStreamerMediaEndpoint::Backends> GStreamerMediaEndpoint::createTran
+@@ -1826,12 +1907,14 @@ ExceptionOr<GStreamerMediaEndpoint::Backends> GStreamerMediaEndpoint::createTran
          source->setRtpHeaderExtensionMapping(rtpHeaderExtensionMapping);
      }, [](std::nullptr_t&) { });
  
@@ -1223,7 +1249,7 @@ index f9dd520c..4a8fe25b 100644
          if (msidSet)
              return;
          if (msid.isEmpty())
-@@ -2013,6 +2074,51 @@ GStreamerRtpSenderBackend::Source GStreamerMediaEndpoint::createSourceForTrack(M
+@@ -2013,6 +2096,51 @@ GStreamerRtpSenderBackend::Source GStreamerMediaEndpoint::createSourceForTrack(M
      return RealtimeOutgoingVideoSourceGStreamer::create(m_ssrcGenerator, track.mediaStreamId(), track);
  }
  
@@ -2313,7 +2339,7 @@ index 582eb782..b47da057 100644
      if (chassisType() == WTF::ChassisType::Mobile)
          uaString.append("Mobile "_s);
 diff --git a/Source/WebCore/platform/graphics/gstreamer/MediaPlayerPrivateGStreamer.cpp b/Source/WebCore/platform/graphics/gstreamer/MediaPlayerPrivateGStreamer.cpp
-index f8661f7f..676c1c51 100644
+index f8661f7f..428d2936 100644
 --- a/Source/WebCore/platform/graphics/gstreamer/MediaPlayerPrivateGStreamer.cpp
 +++ b/Source/WebCore/platform/graphics/gstreamer/MediaPlayerPrivateGStreamer.cpp
 @@ -1258,6 +1258,11 @@ void MediaPlayerPrivateGStreamer::setPlaybinURL(const URL& url)
@@ -2328,21 +2354,35 @@ index f8661f7f..676c1c51 100644
  }
  
  static void setSyncOnClock(GstElement* element, bool sync)
-@@ -2917,6 +2922,13 @@ void MediaPlayerPrivateGStreamer::downloadBufferFileCreatedCallback(MediaPlayerP
+@@ -2907,8 +2912,13 @@ void MediaPlayerPrivateGStreamer::configureDownloadBuffer(GstElement* element)
+     g_object_set(element, "temp-template", newDownloadTemplate.utf8(), nullptr);
+     GST_DEBUG_OBJECT(pipeline(), "Reconfigured file download template from '%s' to '%s'", oldDownloadTemplate.get(), newDownloadTemplate.utf8());
+ 
++#if !OS(PEOS)
++    // On PeOS the files of the players at work are there too (below): this
++    // took them away from a sound still loading, which then failed. What a
++    // crash left is removed once, when the web view starts.
+     auto newDownloadPrefixPath = makeStringByReplacingAll(newDownloadTemplate.span(), "XXXXXX"_s, ""_s);
+     purgeOldDownloadFiles(newDownloadPrefixPath);
++#endif
+ }
+ 
+ void MediaPlayerPrivateGStreamer::downloadBufferFileCreatedCallback(MediaPlayerPrivateGStreamer* player)
+@@ -2917,6 +2927,13 @@ void MediaPlayerPrivateGStreamer::downloadBufferFileCreatedCallback(MediaPlayerP
  
      g_signal_handlers_disconnect_by_func(player->m_downloadBuffer.get(), reinterpret_cast<gpointer>(downloadBufferFileCreatedCallback), player);
  
 +#if OS(PEOS)
 +    // On PeOS a file removed is gone at once, open or not: it stays while it
 +    // is used; the download buffer removes it when it closes it (temp-remove),
-+    // purgeOldDownloadFiles what a crash left.
++    // the web view, when it starts, what a crash left.
 +    return;
 +#endif
 +
      GUniqueOutPtr<char> downloadFileChars;
      g_object_get(player->m_downloadBuffer.get(), "temp-location", &downloadFileChars.outPtr(), nullptr);
      auto downloadFile = GMallocString::unsafeAdoptFromUTF8(WTF::move(downloadFileChars));
-@@ -4284,7 +4296,7 @@ void MediaPlayerPrivateGStreamer::setViewportVisibility(ViewportVisibility visib
+@@ -4284,7 +4301,7 @@ void MediaPlayerPrivateGStreamer::setViewportVisibility(ViewportVisibility visib
  
  void MediaPlayerPrivateGStreamer::managePlayerSuspend()
  {
@@ -2351,7 +2391,7 @@ index f8661f7f..676c1c51 100644
          return;
  
      RefPtr player = m_player.get();
-@@ -4298,7 +4310,9 @@ void MediaPlayerPrivateGStreamer::managePlayerSuspend()
+@@ -4298,7 +4315,9 @@ void MediaPlayerPrivateGStreamer::managePlayerSuspend()
      });
  
      bool muted = isMuted();

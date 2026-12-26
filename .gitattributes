@@ -1,1 +1,3 @@
 * text eol=lf
+# A font is bytes, not lines
+*.ttf binary

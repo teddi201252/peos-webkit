@@ -10,6 +10,7 @@
 // The same program is WebKit's WebProcess and NetworkProcess (main.cpp):
 // one copy of WebKit on the disk.
 #include <errno.h>
+#include <glib/gstdio.h>
 #include <glib-unix.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1057,6 +1058,26 @@ static void set_test_environment(void)
     g_free(env);
 }
 
+// What a crash left of the media being played (WebKit-Media-XXXXXX): removed
+// here, before any page's process. WebKit did it at every player it made, and
+// took away the files of the others at work (a removed file is gone at once).
+static void remove_old_media(const char *folder)
+{
+    GDir *dir = g_dir_open(folder, 0, NULL);
+    if (!dir)
+        return;
+    GPtrArray *old = g_ptr_array_new_with_free_func(g_free);
+    for (const char *name; (name = g_dir_read_name(dir));)
+        if (g_str_has_prefix(name, "WebKit-Media-"))
+            g_ptr_array_add(old, g_build_filename(folder, name, NULL));
+    g_dir_close(dir);
+    for (guint i = 0; i < old->len; i++)
+        (void)g_unlink(old->pdata[i]);
+    if (old->len)
+        fprintf(stderr, "webview: %u old media files removed\n", old->len);
+    g_ptr_array_free(old, TRUE);
+}
+
 int webview_main(int argc, char **argv)
 {
     const char *fd_text = getenv(PEOS_WEBVIEW_FD_ENV);
@@ -1083,6 +1104,7 @@ int webview_main(int argc, char **argv)
     // where the media being played are kept (WebKit's default is /var/tmp)
     char *media = g_build_filename(cache, "media", NULL);
     g_mkdir_with_parents(media, 0700);
+    remove_old_media(media);
     g_setenv("WPE_SHELL_MEDIA_DISK_CACHE_PATH", media, TRUE);
     g_free(media);
     g_mkdir_with_parents(data, 0700);

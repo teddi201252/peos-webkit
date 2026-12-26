@@ -109,9 +109,9 @@ packages() {
     done <<EOF
 libffi pcre2 zlib icu
 openssl nghttp2 libpsl sqlite
-libjpeg-turbo libwebp expat freetype
+libjpeg-turbo libwebp expat libpng
 libgpg-error libtasn1 xkbcommon opus mpg123
-libvpx libxml2 libpng glib
+libvpx libxml2 freetype glib
 mesa harfbuzz fontconfig libgcrypt
 libxslt libsrtp glib-networking libsoup
 gstreamer libepoxy
