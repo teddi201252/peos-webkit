@@ -12,6 +12,8 @@
 
 #include <peos/peos.h>
 
+#include "../webview/confine.h"   // the sound out comes from webview
+
 #define PACKAGE "peos-webkit"
 #define VERSION "1.0"
 
@@ -81,7 +83,7 @@ static gint sink_write(GstAudioSink *sink, gpointer data, guint length)
     if (self->fd < 0) {
         gint64 now = g_get_monotonic_time();
         if (!self->refused || now >= self->again) {
-            self->fd = peos_audio_open();
+            self->fd = peos_broker_audio_open();
             if (self->fd >= 0) {
                 g_printerr("peosaudiosink: the sound out is open\n");   // a line in the log: a page's sound played
             } else {

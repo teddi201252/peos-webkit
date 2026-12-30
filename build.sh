@@ -408,6 +408,8 @@ webview() {
     DESTDIR="$WK/wpe-install" cmake --install "$b" --component Development > "$WK/logs/wpe-install.txt"
     set -- -I"$inc" -I"$inc/wpe-platform" $("$WK/pkg-config" --cflags gio-2.0 libsoup-3.0 xkbcommon)
     "$WK/peos-gcc" -O2 -std=gnu11 -Wall -c "$PORT/webview/webview.c" -o "$b/webview.o" "$@"
+    "$WK/peos-gcc" -O2 -std=gnu11 -Wall -c "$PORT/webview/confine.c" -o "$b/webview-confine.o" "$@"
+    "$WK/peos-gcc" -O2 -std=gnu11 -Wall -c "$PORT/webview/broker.c" -o "$b/webview-broker.o" "$@"
     "$WK/peos-g++" -O2 -c "$PORT/webview/main.cpp" -o "$b/webview-main.o"
     # GStreamer's plugins registered in the WebProcess, and PeOS's sound
     set -- $("$WK/pkg-config" --cflags gstreamer-1.0 gstreamer-audio-1.0 gstreamer-video-1.0 gstreamer-base-1.0)
@@ -418,8 +420,12 @@ webview() {
     local cmd main="Source/WebKit/CMakeFiles/WebProcess.dir/WebProcess/EntryPoint/unix/WebProcessMain.cpp.o"
     cmd="$(cd "$b" && ninja -t commands bin/WPEWebProcess | tail -1)"
     case "$cmd" in *"$main"*) ;; *) echo "webkit: WPEWebProcess's link has no $main"; exit 1 ;; esac
-    cmd="$(replace "$cmd" "$main" "$b/webview-main.o $b/webview.o $b/peos-gst-plugins.o $b/peos-gst-audiosink.o $b/peos-gst-src.o")"
-    cmd="$(replace "$cmd" "-o bin/WPEWebProcess" "-o bin/webkit")"
+    cmd="$(replace "$cmd" "$main" "$b/webview-main.o $b/webview.o $b/webview-confine.o $b/webview-broker.o $b/peos-gst-plugins.o $b/peos-gst-audiosink.o $b/peos-gst-src.o")"
+    # what the sites' processes ask of webview instead (webview/broker.c)
+    local wrap="" w
+    for w in peos_svc_connect peos_fopen peos_stat_ex peos_readdir peos_ftruncate peos_unlink peos_fread peos_fwrite \
+        peos_write_fd peos_fseek peos_fsize peos_fclose g_subprocess_launcher_spawnv; do wrap="$wrap -Wl,--wrap=$w"; done
+    cmd="$(replace "$cmd" "-o bin/WPEWebProcess" "$wrap -o bin/webkit")"
     (cd "$b" && eval "$cmd")
     "$TC/x86_64-peos-strip" -o "$OUT/webkit" "$b/bin/webkit"
     echo "webkit: build/webkit/webkit ($(du -h "$OUT/webkit" | cut -f1)): webview, WPEWebProcess, WPENetworkProcess"

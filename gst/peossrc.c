@@ -26,6 +26,8 @@
 #include <peos/peos.h>
 #include <peos/webview.h>
 
+#include "../webview/confine.h"   // the microphone and the camera come from webview
+
 #define PACKAGE "peos-webkit"
 #define VERSION "1.0"
 
@@ -50,7 +52,7 @@ static GstStaticPadTemplate audio_src_template =
 static gboolean mic_open(GstAudioSrc *src)
 {
     PeosAudioSrc *self = (PeosAudioSrc *)src;
-    self->fd = peos_mic_open(PEOS_MIC_DEFAULT);
+    self->fd = peos_broker_mic_open(PEOS_MIC_DEFAULT);
     if (self->fd < 0) {
         GST_ELEMENT_ERROR(src, RESOURCE, OPEN_READ, ("No microphone (or no \"microphone\" capability)"), (NULL));
         return FALSE;
@@ -197,7 +199,7 @@ static gboolean video_start(GstBaseSrc *base)
         return FALSE;
     }
     self->fps = 30;
-    self->fd = peos_camera_open(info.id, self->fourcc, self->width, self->height, self->fps);
+    self->fd = peos_broker_camera_open(info.id, self->fourcc, self->width, self->height, self->fps);
     if (self->fd < 0 || peos_camera_map_len(self->fd, &self->shm, &self->shm_len) < 0 || !self->shm) {
         if (self->fd >= 0)
             (void)peos_fclose((uint64_t)self->fd);

@@ -10,11 +10,13 @@
 // The same program is WebKit's WebProcess and NetworkProcess (main.cpp):
 // one copy of WebKit on the disk.
 #include <errno.h>
+#include <fcntl.h>
 #include <glib/gstdio.h>
 #include <glib-unix.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include <wpe/webkit.h>
 #include <wpe/peos/wpe-peos.h>
 
@@ -22,7 +24,12 @@
 #include <peos/tz.h>
 #include <peos/webview.h>
 
+#include "confine.h"
+
 #define PAGES 64
+#define FILES 8                // folders of the user's own pages, a page
+
+int peos_page_pid(WebKitWebView *view);   // main.cpp
 
 typedef struct {
     uint32_t id;               // the app's number; 0: free
@@ -35,6 +42,9 @@ typedef struct {
     char *menu_image;          // the image of its last PEOS_WV_MENU (PEOS_WV_SAVE_IMAGE)
     uint32_t menu_n;           // which menu: a later one drops those still being asked
     int32_t held;              // PEOS_WV_CAPTURE_*: told to the app
+    char *origin;              // of the page there now
+    int allowed_pid;           // the process given the microphone or the camera, for origin
+    char *files[FILES];        // what the network process may read for it (file_opened)
 } page_t;
 
 static int64_t g_fd = -1;
@@ -119,11 +129,12 @@ static void surface_for(page_t *p, uint32_t w, uint32_t h)
     if (p->surface)
         (void)peos_munmap((uint64_t)(uintptr_t)p->surface, p->surface_len);
     if (p->surface_fd >= 0)
-        (void)peos_fclose((uint64_t)p->surface_fd);
+        (void)close((int)p->surface_fd);
     p->surface = NULL;
     p->surface_fd = peos_shm_create_fd(len);
     if (p->surface_fd < 0)
         return;
+    (void)fcntl((int)p->surface_fd, F_SETFD, FD_CLOEXEC);   // a page is not for the other pages' processes
     uint64_t a = peos_shm_view(p->surface_fd, 0, 0, len, PEOS_PROT_READ | PEOS_PROT_WRITE, 0);
     if (a == (uint64_t)-1 || !a)
         return;
@@ -279,6 +290,12 @@ static WebKitWebView *on_create(WebKitWebView *web_view, WebKitNavigationAction 
     (void)data;
     page_t *p = page_by_web_view(web_view);
     WebKitURIRequest *req = webkit_navigation_action_get_request(action);
+    const char *to = req ? webkit_uri_request_get_uri(req) : NULL, *here = webkit_web_view_get_uri(web_view);
+    // A site does not open the user's files: the app would load them as if
+    // the user had asked (WebKit stops it in the page's process, which is not
+    // to be trusted with it).
+    if (to && !g_ascii_strncasecmp(to, "file:", 5) && (!here || g_ascii_strncasecmp(here, "file:", 5)))
+        return NULL;
     if (p && req)
         send_msg(PEOS_WV_OPEN, p->id, 0, 0, 0, 0, webkit_uri_request_get_uri(req), -1);
     return NULL;
@@ -297,6 +314,23 @@ static char *page_origin(WebKitWebView *web_view)
     return o;
 }
 
+// Another site's page in the view: what the user allowed was the one before's.
+static void on_load_changed(WebKitWebView *web_view, WebKitLoadEvent event, gpointer data)
+{
+    (void)data;
+    page_t *p = page_by_web_view(web_view);
+    if (!p || event != WEBKIT_LOAD_COMMITTED)
+        return;
+    char *origin = page_origin(web_view);
+    if (g_strcmp0(origin, p->origin)) {
+        if (p->allowed_pid)
+            peos_broker_forget(p->allowed_pid);
+        p->allowed_pid = 0;
+    }
+    g_free(p->origin);
+    p->origin = origin;
+}
+
 static gboolean on_permission(WebKitWebView *web_view, WebKitPermissionRequest *request, gpointer data)
 {
     (void)data;
@@ -311,6 +345,12 @@ static gboolean on_permission(WebKitWebView *web_view, WebKitPermissionRequest *
         kind = webkit_user_media_permission_is_for_display_device(m) ? PEOS_WV_ASK_SCREEN
              : webkit_user_media_permission_is_for_video_device(m) ? PEOS_WV_ASK_CAMERA : PEOS_WV_ASK_MICROPHONE;
         both = kind == PEOS_WV_ASK_CAMERA && webkit_user_media_permission_is_for_audio_device(m);
+        int devices = kind == PEOS_WV_ASK_SCREEN ? 0 : kind == PEOS_WV_ASK_CAMERA ? PEOS_BROKER_CAMERA : PEOS_BROKER_MICROPHONE;
+        if (both)
+            devices |= PEOS_BROKER_MICROPHONE;
+        g_object_set_data(G_OBJECT(request), "peos-devices", GINT_TO_POINTER(devices));
+        g_object_set_data(G_OBJECT(request), "peos-pid", GINT_TO_POINTER(peos_page_pid(web_view)));
+        g_object_set_data(G_OBJECT(request), "peos-page", GUINT_TO_POINTER(p ? p->id : 0));   // the answer names only the request
     }
     if (!p || !kind) {
         webkit_permission_request_deny(request);
@@ -583,7 +623,70 @@ static void on_resource_started(WebKitWebView *web_view, WebKitWebResource *res,
     g_signal_connect(res, "failed", G_CALLBACK(on_resource_failed), NULL);
 }
 
+// ---- the user's own files, opened as pages (file:) ----
+
+static char *g_data;           // the folder of the pages' data
+
+// Whether path is folder or something in it.
+static gboolean inside(const char *path, const char *folder)
+{
+    size_t n = strlen(folder);
+    return !strncmp(path, folder, n) && (path[n] == '/' || !path[n]);
+}
+
+// The user opened uri in this page: the network process, which has no files
+// of the disk, may read it and what is beside it (the page's pictures, its
+// style), while the page is there. A folder: what is in it. A file at the
+// top of the disk: only it, or that would be the whole disk.
+static void file_opened(page_t *p, const char *uri)
+{
+    char *bare = g_strndup(uri, strcspn(uri, "?#"));
+    char *path = g_filename_from_uri(bare, NULL, NULL);
+    g_free(bare);
+    if (!path)
+        return;
+    if (!g_file_test(path, G_FILE_TEST_IS_DIR)) {
+        char *folder = g_path_get_dirname(path);
+        if (strcmp(folder, "/")) {
+            g_free(path);
+            path = folder;
+        } else
+            g_free(folder);
+    }
+    size_t len = strlen(path);
+    while (len > 1 && path[len - 1] == '/')
+        path[--len] = 0;
+    for (int i = 0; i < FILES; i++)
+        if (p->files[i] && !strcmp(p->files[i], path)) {
+            g_free(path);
+            return;
+        }
+    g_free(p->files[FILES - 1]);
+    memmove(p->files + 1, p->files, (FILES - 1) * sizeof(p->files[0]));
+    p->files[0] = path;
+}
+
+int peos_webview_above_data(const char *path)
+{
+    return inside(g_data, path);
+}
+
+int peos_webview_file_allowed(const char *path, int pid)
+{
+    if (path[0] != '/' || strstr(path, "/../") || g_str_has_suffix(path, "/..") || inside(path, g_data))
+        return 0;
+    for (int i = 0; i < PAGES; i++)
+        for (int k = 0; g_pages[i].id && k < FILES && (!pid || peos_page_pid(g_pages[i].web_view) == pid); k++)
+            if (g_pages[i].files[k] && inside(path, g_pages[i].files[k]))
+                return 1;
+    return 0;
+}
+
 // ---- downloads ----
+
+// The network process writes a download in the pages' data (<data>/downloads),
+// the only place it can write; when it is whole it is moved where it goes.
+static char *g_incoming;
 
 static void dl_send(WebKitDownload *dl, int32_t state)
 {
@@ -594,7 +697,7 @@ static void dl_send(WebKitDownload *dl, int32_t state)
     WebKitURIResponse *r = webkit_download_get_response(dl);
     guint64 all = r ? webkit_uri_response_get_content_length(r) : 0;
     send_msg(PEOS_WV_DOWNLOAD, p ? p->id : 0, id, state, (int32_t)(got / 1024u), (int32_t)(all / 1024u),
-             webkit_download_get_destination(dl), -1);
+             g_object_get_data(G_OBJECT(dl), "peos-to"), -1);
 }
 
 static void on_dl_received(WebKitDownload *dl, guint64 len, gpointer data)
@@ -609,17 +712,69 @@ static void on_dl_received(WebKitDownload *dl, guint64 len, gpointer data)
     dl_send(dl, PEOS_WV_DL_PROGRESS);
 }
 
+// It does not come: what there is of it goes, and its name, if we made it.
+static void dl_drop(WebKitDownload *dl)
+{
+    const char *part = g_object_get_data(G_OBJECT(dl), "peos-part"), *to = g_object_get_data(G_OBJECT(dl), "peos-to");
+    if (part)
+        (void)g_unlink(part);
+    if (to && g_object_get_data(G_OBJECT(dl), "peos-held"))
+        (void)g_unlink(to);
+    dl_send(dl, PEOS_WV_DL_FAILED);
+}
+
+static void on_dl_moved(GObject *file, GAsyncResult *result, gpointer data)
+{
+    WebKitDownload *dl = data;
+    GError *error = NULL;
+    if (g_file_move_finish(G_FILE(file), result, &error))
+        dl_send(dl, PEOS_WV_DL_DONE);
+    else {
+        fprintf(stderr, "webview: a download could not go to %s: %s\n", (const char *)g_object_get_data(G_OBJECT(dl), "peos-to"),
+                error->message);
+        g_error_free(error);
+        dl_drop(dl);
+    }
+    g_object_unref(dl);
+}
+
+// WebKit says it after a failure too.
 static void on_dl_finished(WebKitDownload *dl, gpointer data)
 {
     (void)data;
-    dl_send(dl, PEOS_WV_DL_DONE);
+    const char *part = g_object_get_data(G_OBJECT(dl), "peos-part"), *to = g_object_get_data(G_OBJECT(dl), "peos-to");
+    if (g_object_get_data(G_OBJECT(dl), "peos-failed") || !part || !to)
+        return;
+    GFile *from = g_file_new_for_path(part), *dest = g_file_new_for_path(to);
+    // a rename, or a copy to another disk, in a thread
+    g_file_move_async(from, dest, G_FILE_COPY_OVERWRITE, G_PRIORITY_DEFAULT, NULL, NULL, NULL, on_dl_moved, g_object_ref(dl));
+    g_object_unref(from);
+    g_object_unref(dest);
 }
 
 static void on_dl_failed(WebKitDownload *dl, GError *error, gpointer data)
 {
     (void)error;
     (void)data;
-    dl_send(dl, PEOS_WV_DL_FAILED);
+    g_object_set_data(G_OBJECT(dl), "peos-failed", GINT_TO_POINTER(1));
+    dl_drop(dl);
+}
+
+// Where the download goes in the end (to). Its name is taken now, with an
+// empty file, or another download of the same name would choose it too.
+static void dl_to(WebKitDownload *dl, const char *to)
+{
+    int fd = g_open(to, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+    if (fd >= 0) {
+        g_object_set_data(G_OBJECT(dl), "peos-held", GINT_TO_POINTER(1));
+        (void)close(fd);
+    }
+    char *part = g_strdup_printf("%s/%d", g_incoming, GPOINTER_TO_INT(g_object_get_data(G_OBJECT(dl), "peos-id")));
+    g_object_set_data_full(G_OBJECT(dl), "peos-to", g_strdup(to), g_free);
+    webkit_download_set_allow_overwrite(dl, TRUE);
+    webkit_download_set_destination(dl, part);
+    g_object_set_data_full(G_OBJECT(dl), "peos-part", part, g_free);
+    dl_send(dl, PEOS_WV_DL_STARTED);
 }
 
 // The file: /downloads/<the name the site suggests>, not over another one.
@@ -646,10 +801,8 @@ static gboolean on_dl_destination(WebKitDownload *dl, char *name, gpointer data)
             g_free(path);
             path = g_strdup_printf("%s (%d)%s", chosen, n, ext);
         }
-        webkit_download_set_allow_overwrite(dl, !ext[0]);
-        webkit_download_set_destination(dl, path);
+        dl_to(dl, path);
         g_free(path);
-        dl_send(dl, PEOS_WV_DL_STARTED);
         return TRUE;
     }
     char *base = g_path_get_basename(name && *name ? name : "download");
@@ -663,10 +816,9 @@ static gboolean on_dl_destination(WebKitDownload *dl, char *name, gpointer data)
         path = g_build_filename("/downloads", alt, NULL);
         g_free(alt);
     }
-    webkit_download_set_destination(dl, path);
+    dl_to(dl, path);
     g_free(path);
     g_free(base);
-    dl_send(dl, PEOS_WV_DL_STARTED);
     return TRUE;
 }
 
@@ -721,6 +873,7 @@ static void new_page(uint32_t id, uint32_t w, uint32_t h)
         snprintf(sig, sizeof sig, "notify::%s-capture-state", *n);
         g_signal_connect(p->web_view, sig, G_CALLBACK(on_capture), NULL);
     }
+    g_signal_connect(p->web_view, "load-changed", G_CALLBACK(on_load_changed), NULL);
     g_signal_connect(p->web_view, "load-failed", G_CALLBACK(on_load_failed), NULL);
     g_signal_connect(p->web_view, "create", G_CALLBACK(on_create), NULL);
     g_signal_connect(p->web_view, "permission-request", G_CALLBACK(on_permission), NULL);
@@ -748,8 +901,11 @@ static void close_page(page_t *p)
     if (p->surface)
         (void)peos_munmap((uint64_t)(uintptr_t)p->surface, p->surface_len);
     if (p->surface_fd >= 0)
-        (void)peos_fclose((uint64_t)p->surface_fd);
+        (void)close((int)p->surface_fd);
     g_free(p->menu_image);
+    g_free(p->origin);
+    for (int i = 0; i < FILES; i++)
+        g_free(p->files[i]);
     memset(p, 0, sizeof(*p));
 }
 
@@ -816,8 +972,11 @@ static void handle(const peos_webview_msg_t *m, const char *text)
         }
         break;
     case PEOS_WV_LOAD:
-        if (p && text[0])
+        if (p && text[0]) {
+            if (!g_ascii_strncasecmp(text, "file:", 5))
+                file_opened(p, text);
             webkit_web_view_load_uri(p->web_view, text);
+        }
         break;
     case PEOS_WV_NAV:
         if (!p)
@@ -906,9 +1065,17 @@ static void handle(const peos_webview_msg_t *m, const char *text)
                 char id[32];
                 snprintf(id, sizeof id, "peos-screen:%u", (unsigned)m->v[2]);
                 webkit_user_media_permission_request_allow_screen(WEBKIT_USER_MEDIA_PERMISSION_REQUEST(req), id, text);
-            } else if (m->v[1])
+            } else if (m->v[1]) {
+                // the process that asked opens them (broker.c), if the page is still in it
+                int devices = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(req), "peos-devices"));
+                int pid = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(req), "peos-pid"));
+                page_t *asked = page_by_id(GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(req), "peos-page")));
+                if (asked && devices && pid && pid == peos_page_pid(asked->web_view)) {
+                    peos_broker_allow(pid, devices);
+                    asked->allowed_pid = pid;
+                }
                 webkit_permission_request_allow(req);
-            else
+            } else
                 webkit_permission_request_deny(req);
             g_hash_table_remove(g_asks, GINT_TO_POINTER(m->v[0]));
         }
@@ -1058,23 +1225,21 @@ static void set_test_environment(void)
     g_free(env);
 }
 
-// What a crash left of the media being played (WebKit-Media-XXXXXX): removed
-// here, before any page's process. WebKit did it at every player it made, and
-// took away the files of the others at work (a removed file is gone at once).
-static void remove_old_media(const char *folder)
+// What an end in the middle left in folder: the downloads that were coming,
+// and the media being played.
+static void remove_left(const char *folder)
 {
     GDir *dir = g_dir_open(folder, 0, NULL);
     if (!dir)
         return;
     GPtrArray *old = g_ptr_array_new_with_free_func(g_free);
     for (const char *name; (name = g_dir_read_name(dir));)
-        if (g_str_has_prefix(name, "WebKit-Media-"))
-            g_ptr_array_add(old, g_build_filename(folder, name, NULL));
+        g_ptr_array_add(old, g_build_filename(folder, name, NULL));
     g_dir_close(dir);
     for (guint i = 0; i < old->len; i++)
         (void)g_unlink(old->pdata[i]);
     if (old->len)
-        fprintf(stderr, "webview: %u old media files removed\n", old->len);
+        fprintf(stderr, "webview: %u files left in %s removed\n", old->len, folder);
     g_ptr_array_free(old, TRUE);
 }
 
@@ -1086,7 +1251,12 @@ int webview_main(int argc, char **argv)
         return 2;
     }
     g_fd = strtol(fd_text, NULL, 10);
+    // the app's channel: a page's process with it would hear the keys typed
+    // in the other pages, and speak to the app as webview
+    (void)fcntl((int)g_fd, F_SETFD, FD_CLOEXEC);
     const char *data = argc > 1 && argv[1][0] ? argv[1] : "/tmp/webview";
+    g_data = g_strdup(data);
+    peos_confine_view(data);
     // where the pages' processes find the fonts and the file types (the
     // engine's own, beside it), and where WebKit keeps its own things:
     // before WebKit starts them, as they inherit them
@@ -1101,13 +1271,22 @@ int webview_main(int argc, char **argv)
     g_setenv("PEOS_WEBKIT_STDOUT", "1", TRUE);
     set_time_zone();
     set_test_environment();
-    // where the media being played are kept (WebKit's default is /var/tmp)
+    // where webview keeps the media being played, for the pages' processes
+    // (broker.c; WebKit's default is /var/tmp)
     char *media = g_build_filename(cache, "media", NULL);
     g_mkdir_with_parents(media, 0700);
-    remove_old_media(media);
+    remove_left(media);
     g_setenv("WPE_SHELL_MEDIA_DISK_CACHE_PATH", media, TRUE);
     g_free(media);
-    g_mkdir_with_parents(data, 0700);
+    g_incoming = g_build_filename(data, "downloads", NULL);
+    g_mkdir_with_parents(g_incoming, 0700);
+    remove_left(g_incoming);
+
+    // Fontconfig looks for its folder in every page's process, which cannot
+    // make it; none, and it complains in the log each time
+    char *fonts = g_build_filename(cache, "fontconfig", NULL);
+    g_mkdir_with_parents(fonts, 0700);
+    g_free(fonts);
 
     static const WPEDisplayPeOSHost host = { on_frame, on_cursor, on_copy, on_paste };
     g_display = wpe_display_peos_new_hosted(&host, NULL);
