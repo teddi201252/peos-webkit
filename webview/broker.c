@@ -41,7 +41,7 @@ typedef struct {
 // A media file's requests (ASK_MEDIA), each answered with an int64_t: the
 // bytes are in the memory the two share.
 #define MEDIA_WINDOW 65536u
-#define MEDIA_MAX (8ull << 30)  // a file at most
+#define MEDIA_MAX (8ull << 30)  // of one process, all its files together
 typedef struct {
     uint64_t at;
     uint32_t len, write;
@@ -427,15 +427,24 @@ uint64_t __wrap_peos_readdir(const char *path, size_t len, char *out, size_t cap
 // ---- webview's side
 
 typedef struct {
+    int refs;                   // the process's own, and one a file
+    uint64_t bytes;             // of the files there are now
+    int64_t gone[2];            // a channel, its second end closed when the process is
+} media_all_t;
+
+typedef struct {
     int fd, pid, role;
     int allowed;                // PEOS_BROKER_*
     int relays;                 // requests to netd still going
-    int *media;                 // media files kept for it, and one
+    struct relay *first;        // these
+    media_all_t *media;         // the media files kept for it
 } child_t;
 
 static GPtrArray *g_children;   // child_t
 #define MEDIA_FILES 256         // of one process, at once
 #define RELAYS_MAX 128          // of one process, at once
+#define ASKS_A_TURN 64          // of one process, before the others and the user's keys
+#define FEEDS_MAX 256           // files being read for the pages of the user's own
 
 static void keep(int64_t fd) { (void)fcntl((int)fd, F_SETFD, FD_CLOEXEC); }   // not for the processes started later
 
@@ -490,17 +499,20 @@ static void answer(int64_t end, const answer_t *ans, int64_t fd, uint32_t rights
 
 // ---- a request to netd
 
-typedef struct {
-    int child_pid;
+typedef struct relay {
+    child_t *child;             // there as long as this is: on_child
+    struct relay *next;
     int client, svc;
     guint client_src, svc_src;
 } relay_t;
 
 static void relay_end(relay_t *r)
 {
-    child_t *c = child_by_pid(r->child_pid);
-    if (c)
-        c->relays--;
+    relay_t **at = &r->child->first;
+    while (*at != r)
+        at = &(*at)->next;
+    *at = r->next;
+    r->child->relays--;
     if (r->client_src)
         g_source_remove(r->client_src);
     if (r->svc_src)
@@ -565,7 +577,7 @@ static gboolean on_net_client(int fd, GIOCondition cond, gpointer data)
 {
     (void)cond;
     relay_t *r = data;
-    child_t *c = child_by_pid(r->child_pid);
+    child_t *c = r->child;
     net_req_t q;
     peos_channel_msg_t m;
     memset(&m, 0, sizeof(m));
@@ -577,7 +589,7 @@ static gboolean on_net_client(int fd, GIOCondition cond, gpointer data)
     for (uint32_t i = 0; got >= 0 && i < m.nfds; i++)
         (void)peos_fclose((uint64_t)m.fds[i].fd);
     // given up, or a second request: over
-    if (got < 0 || r->svc >= 0 || m.len != sizeof(q) || !c)
+    if (got < 0 || r->svc >= 0 || m.len != sizeof(q))
         goto end;
     if (!net_allowed(&q)) {
         char what[64];
@@ -619,6 +631,8 @@ typedef struct {
     int file, pipe;
 } feed_t;
 
+static int g_feeds;
+
 static gpointer feed(gpointer data)
 {
     feed_t *f = data;
@@ -637,12 +651,15 @@ out:
     (void)close(f->pipe);
     (void)close(f->file);
     g_free(f);
+    g_atomic_int_add(&g_feeds, -1);
     return NULL;
 }
 
 static int64_t open_fed(const char *path)
 {
     peos_stat_t st;
+    if (g_atomic_int_get(&g_feeds) >= FEEDS_MAX)   // each is a thread, as long as its reader likes
+        return -1;
     if (peos_stat_ex(path, strlen(path), &st, 0) < 0 || st.kind != PEOS_STAT_FILE)
         return -1;
     int file = open(path, O_RDONLY | O_CLOEXEC);
@@ -658,8 +675,10 @@ static int64_t open_fed(const char *path)
     feed_t *f = g_new0(feed_t, 1);
     f->file = file;
     f->pipe = (int)ends[1];
+    g_atomic_int_add(&g_feeds, 1);
     GThread *t = g_thread_try_new("file", feed, f, NULL);
     if (!t) {
+        g_atomic_int_add(&g_feeds, -1);
         (void)close(file);
         (void)close((int)ends[0]);
         (void)close((int)ends[1]);
@@ -700,8 +719,31 @@ typedef struct {
     int end, file;
     uint8_t *window;
     char *path;
-    int *open;                  // how many files its process has (child_t.media)
+    uint64_t size;
+    media_all_t *all;           // its process's (child_t.media)
 } keep_media_t;
+
+static void media_unref(media_all_t *all)
+{
+    if (g_atomic_int_dec_and_test(&all->refs)) {
+        (void)close((int)all->gone[0]);
+        g_free(all);
+    }
+}
+
+// Room for the file to be `size` bytes long: a page must not fill the disk.
+static int media_room(keep_media_t *k, uint64_t size)
+{
+    if (size <= k->size)
+        return 1;
+    uint64_t more = size - k->size;
+    if (__atomic_add_fetch(&k->all->bytes, more, __ATOMIC_RELAXED) > MEDIA_MAX) {
+        (void)__atomic_sub_fetch(&k->all->bytes, more, __ATOMIC_RELAXED);
+        return 0;
+    }
+    k->size = size;
+    return 1;
+}
 
 static void media_end(keep_media_t *k)
 {
@@ -712,8 +754,8 @@ static void media_end(keep_media_t *k)
     if (k->window)
         (void)peos_munmap((uint64_t)(uintptr_t)k->window, MEDIA_WINDOW);
     (void)close(k->end);
-    if (g_atomic_int_dec_and_test(k->open))
-        g_free(k->open);
+    (void)__atomic_sub_fetch(&k->all->bytes, k->size, __ATOMIC_RELAXED);
+    media_unref(k->all);
     g_free(k->path);
     g_free(k);
 }
@@ -722,22 +764,31 @@ static gpointer media_serve(gpointer data)
 {
     keep_media_t *k = data;
     for (;;) {
+        // Until the process closes its end, or is gone itself: it may have
+        // given us the other end too, and that one we would never see close.
+        peos_wait_item_t w[2] = { { k->end, PEOS_WAIT_READ, 0 }, { (int32_t)k->all->gone[0], PEOS_WAIT_READ, 0 } };
+        if (peos_wait(w, 2, PEOS_WAIT_FOREVER) <= 0 || w[1].revents)
+            break;
         media_ask_t q;
         peos_channel_msg_t m;
         memset(&m, 0, sizeof(m));
         m.data = &q;
         m.len = sizeof(q);
-        if (peos_channel_recv(k->end, &m, 0) < 0)   // closed: the media is over
+        int64_t r = peos_channel_recv(k->end, &m, PEOS_CHANNEL_NONBLOCK);
+        if (r == PEOS_CHANNEL_AGAIN)
+            continue;
+        if (r < 0)   // closed: the media is over
             break;
         for (uint32_t i = 0; i < m.nfds; i++)
             (void)peos_fclose((uint64_t)m.fds[i].fd);
         int64_t n = -1;
-        if (m.len == sizeof(q) && q.len <= MEDIA_WINDOW && q.at <= MEDIA_MAX - MEDIA_WINDOW && lseek(k->file, (off_t)q.at, SEEK_SET) >= 0)
+        if (m.len == sizeof(q) && q.len <= MEDIA_WINDOW && q.at <= MEDIA_MAX - MEDIA_WINDOW &&
+            (!q.write || media_room(k, q.at + q.len)) && lseek(k->file, (off_t)q.at, SEEK_SET) >= 0)
             n = q.write ? write(k->file, k->window, q.len) : read(k->file, k->window, q.len);
         memset(&m, 0, sizeof(m));
         m.data = &n;
         m.len = sizeof(n);
-        if (peos_channel_send(k->end, &m, 0) != 0)
+        if (peos_channel_send(k->end, &m, PEOS_CHANNEL_NONBLOCK) != 0)   // (it asks one thing at a time)
             break;
     }
     media_end(k);
@@ -755,8 +806,8 @@ static void media_start(child_t *c, int64_t end)
     keep_media_t *k = g_new0(keep_media_t, 1);
     k->end = (int)end;
     k->file = -1;
-    k->open = c->media;
-    int count = g_atomic_int_add(c->media, 1);   // one of them is the process's own
+    k->all = c->media;
+    int count = g_atomic_int_add(&c->media->refs, 1);   // one of them is the process's own
     int64_t shm = -1;
     if (folder && count <= MEDIA_FILES) {
         k->path = g_strdup_printf("%s/%u", folder, ++number);
@@ -765,10 +816,16 @@ static void media_start(child_t *c, int64_t end)
         uint64_t w = shm >= 0 ? peos_shm_view(shm, 0, 0, MEDIA_WINDOW, PEOS_PROT_READ | PEOS_PROT_WRITE, 0) : 0;
         k->window = w == (uint64_t)-1 ? NULL : (uint8_t *)(uintptr_t)w;
     }
-    GThread *t = k->file >= 0 && k->window ? g_thread_try_new("media", media_serve, k, NULL) : NULL;
+    GThread *t = NULL;
+    if (k->file >= 0 && k->window) {
+        // Answered before the thread is there: it closes end when the process
+        // does, and the number may be another process's channel by then.
+        answer(end, &ans, shm, PEOS_FD_RD | PEOS_FD_WR | PEOS_FD_MAP);
+        shm = -1;
+        t = g_thread_try_new("media", media_serve, k, NULL);
+    }
     if (t) {
         g_thread_unref(t);
-        answer(end, &ans, shm, PEOS_FD_RD | PEOS_FD_WR | PEOS_FD_MAP);
         return;
     }
     if (shm >= 0)
@@ -789,7 +846,9 @@ static void serve(child_t *c, const ask_t *q, const char *path, int64_t end)
     int pages = c->role == PEOS_ROLE_PAGES;
     if (q->op == ASK_NET && pages && c->relays < RELAYS_MAX) {
         relay_t *r = g_new0(relay_t, 1);
-        r->child_pid = c->pid;
+        r->child = c;
+        r->next = c->first;
+        c->first = r;
         r->client = (int)end;
         r->svc = -1;
         c->relays++;
@@ -847,7 +906,7 @@ static gboolean on_child(int fd, GIOCondition cond, gpointer data)
 {
     (void)cond;
     child_t *c = data;
-    for (;;) {
+    for (int turn = 0; turn < ASKS_A_TURN; turn++) {
         uint8_t buf[PEOS_CHANNEL_MSG_MAX + 1];
         peos_channel_msg_t m;
         memset(&m, 0, sizeof(m));
@@ -858,8 +917,10 @@ static gboolean on_child(int fd, GIOCondition cond, gpointer data)
             return G_SOURCE_CONTINUE;
         if (r < 0) {   // the process is gone
             g_ptr_array_remove(g_children, c);
-            if (g_atomic_int_dec_and_test(c->media))
-                g_free(c->media);
+            while (c->first)
+                relay_end(c->first);
+            (void)close((int)c->media->gone[1]);
+            media_unref(c->media);
             (void)close(fd);
             g_free(c);
             return G_SOURCE_REMOVE;
@@ -879,6 +940,7 @@ static gboolean on_child(int fd, GIOCondition cond, gpointer data)
         buf[m.len] = 0;
         serve(c, &q, (const char *)buf + sizeof(q), m.fds[0].fd);
     }
+    return G_SOURCE_CONTINUE;   // the rest at the next turn
 }
 
 // WebKit starts its processes with this (ProcessLauncherGLib.cpp): each gets
@@ -890,14 +952,23 @@ GSubprocess *__wrap_g_subprocess_launcher_spawnv(GSubprocessLauncher *self, cons
 {
     int role = g_str_has_suffix(argv[0], "/WPEWebProcess") ? PEOS_ROLE_PAGES
              : g_str_has_suffix(argv[0], "/WPENetworkProcess") ? PEOS_ROLE_NETWORK : -1;
-    int64_t pair[2];
-    if (role < 0 || peos_channel_create(pair) != 0) {
+    int64_t pair[2], gone[2];
+    if (role < 0 || peos_channel_create(gone) != 0) {
+        g_set_error(error, G_IO_ERROR, G_IO_ERROR_FAILED, "%s: not started", argv[0]);
+        return NULL;
+    }
+    if (peos_channel_create(pair) != 0) {
+        (void)close((int)gone[0]);
+        (void)close((int)gone[1]);
         g_set_error(error, G_IO_ERROR, G_IO_ERROR_FAILED, "%s: not started", argv[0]);
         return NULL;
     }
     for (int fd = 3; fd < 1024; fd++)
         if (peos_fd_rights((uint64_t)fd) >= 0)
             keep(fd);
+    // It cannot pass its end on: with us holding both, it would never be seen
+    // to close when the process ends.
+    (void)peos_fd_restrict((uint64_t)pair[1], PEOS_FD_RD | PEOS_FD_WR | PEOS_FD_WAIT);
     char number[16];
     g_snprintf(number, sizeof number, "%d", (int)pair[1]);
     g_subprocess_launcher_setenv(self, PEOS_BROKER_ENV, number, TRUE);
@@ -906,14 +977,17 @@ GSubprocess *__wrap_g_subprocess_launcher_spawnv(GSubprocessLauncher *self, cons
     const char *id = p ? g_subprocess_get_identifier(p) : NULL;
     if (!id) {
         (void)close((int)pair[0]);
+        (void)close((int)gone[0]);
+        (void)close((int)gone[1]);
         return p;
     }
     child_t *c = g_new0(child_t, 1);
     c->fd = (int)pair[0];
     c->pid = atoi(id);
     c->role = role;
-    c->media = g_new(int, 1);
-    *c->media = 1;
+    c->media = g_new0(media_all_t, 1);
+    c->media->refs = 1;
+    memcpy(c->media->gone, gone, sizeof(gone));
     if (!g_children)
         g_children = g_ptr_array_new();
     g_ptr_array_add(g_children, c);

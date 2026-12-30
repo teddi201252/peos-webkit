@@ -371,6 +371,22 @@ replace() {
     printf '%s\n' "$out$rest"
 }
 
+# WebKit's link command, with the packages there are: one updated since
+# WebKit was configured (a fix of OpenSSL's) has another folder, and WebKit
+# is linked again with it, not compiled again.
+link_command() {
+    local cmd was now
+    cmd="$(cd "$WK/build-wpe" && ninja -t commands bin/WPEWebProcess | tail -1)"
+    for was in $(printf '%s\n' "$cmd" | grep -o "$WK/mirror/packages/packages/[^/ ]*/[^/ ]*" | sort -u); do
+        [ ! -d "$was" ] || continue
+        now="$(ls -d "${was%/*}"/* 2>/dev/null)"
+        [ -d "$now" ] || { echo "webkit: $was is gone, and no one version in its place" >&2; return 1; }
+        echo "webkit: ${was#"$WK"/mirror/packages/packages/} is now ${now##*/}" >&2
+        cmd="$(replace "$cmd" "$was/" "$now/")"
+    done
+    printf '%s\n' "$cmd"
+}
+
 # make test-wpe's app (tests/webkit/wpecheck): WebKit's UIProcess in a
 # Starlight window. Linked as WPEWebProcess is (ninja's own command, its
 # main object swapped): the same libraries in the same order. Into
@@ -386,7 +402,7 @@ wpecheck() {
     "$WK/peos-gcc" -O2 -std=gnu11 -c "$ROOT/tests/webkit/wpecheck/wpecheck.c" -o "$b/wpecheck.o" \
         -I"$inc" -I"$inc/wpe-platform" $("$WK/pkg-config" --cflags gio-2.0 libsoup-3.0 xkbcommon)
     local cmd main="Source/WebKit/CMakeFiles/WebProcess.dir/WebProcess/EntryPoint/unix/WebProcessMain.cpp.o"
-    cmd="$(cd "$b" && ninja -t commands bin/WPEWebProcess | tail -1)"
+    cmd="$(link_command)" || exit 1
     case "$cmd" in *"$main"*) ;; *) echo "webkit: WPEWebProcess's link has no $main"; exit 1 ;; esac
     cmd="$(replace "$cmd" "$main" "$b/wpecheck.o")"
     cmd="$(replace "$cmd" "-o bin/WPEWebProcess" "-o bin/wpecheck")"
@@ -418,7 +434,7 @@ webview() {
         -o "$b/peos-gst-audiosink.o" "$@"
     "$WK/peos-gcc" -O2 -std=gnu11 -Wall -DGST_PLUGIN_BUILD_STATIC -c "$PORT/gst/peossrc.c" -o "$b/peos-gst-src.o" "$@"
     local cmd main="Source/WebKit/CMakeFiles/WebProcess.dir/WebProcess/EntryPoint/unix/WebProcessMain.cpp.o"
-    cmd="$(cd "$b" && ninja -t commands bin/WPEWebProcess | tail -1)"
+    cmd="$(link_command)" || exit 1
     case "$cmd" in *"$main"*) ;; *) echo "webkit: WPEWebProcess's link has no $main"; exit 1 ;; esac
     cmd="$(replace "$cmd" "$main" "$b/webview-main.o $b/webview.o $b/webview-confine.o $b/webview-broker.o $b/peos-gst-plugins.o $b/peos-gst-audiosink.o $b/peos-gst-src.o")"
     # what the sites' processes ask of webview instead (webview/broker.c)
@@ -436,7 +452,7 @@ webview() {
 # itself (licenses.py stops at a library whose licence it does not find).
 licenses() {
     mkdir -p "$OUT"
-    (cd "$WK/build-wpe" && ninja -t commands bin/WPEWebProcess | tail -1) > "$WK/logs/link-command.txt"
+    link_command > "$WK/logs/link-command.txt" 2>/dev/null || exit 1
     python3 "$PORT/licenses.py" "$SRC" "$ROOT" "$OUT/licenses" < "$WK/logs/link-command.txt"
 }
 

@@ -24,6 +24,7 @@
 #include <peos/tz.h>
 #include <peos/webview.h>
 
+#include "bounds.h"
 #include "confine.h"
 
 #define PAGES 64
@@ -156,6 +157,8 @@ static void on_frame(WPEView *view, const guint8 *pixels, guint stride, int widt
     page_t *p = page_by_view(view);
     if (!p || !p->surface || !pixels)
         return;
+    if (!wv_rows(stride, width, height))
+        return;
     int mw = width < (int)p->w ? width : (int)p->w, mh = height < (int)p->h ? height : (int)p->h;
     WPERectangle whole = { 0, 0, mw, mh };
     if (!n_rects) {
@@ -164,13 +167,8 @@ static void on_frame(WPEView *view, const guint8 *pixels, guint stride, int widt
     }
     int bx0 = mw, by0 = mh, bx1 = 0, by1 = 0;
     for (guint i = 0; i < n_rects; i++) {
-        int x0 = rects[i].x < 0 ? 0 : rects[i].x, y0 = rects[i].y < 0 ? 0 : rects[i].y;
-        int x1 = rects[i].x + rects[i].width, y1 = rects[i].y + rects[i].height;
-        if (x1 > mw)
-            x1 = mw;
-        if (y1 > mh)
-            y1 = mh;
-        if (x1 <= x0 || y1 <= y0)
+        int x0, y0, x1, y1;
+        if (!wv_clip(rects[i].x, rects[i].y, rects[i].width, rects[i].height, mw, mh, &x0, &y0, &x1, &y1))
             continue;
         for (int y = y0; y < y1; y++)
             memcpy(p->surface + (size_t)y * p->stride + (size_t)x0 * 4u, pixels + (size_t)y * stride + (size_t)x0 * 4u,
@@ -290,7 +288,7 @@ static WebKitWebView *on_create(WebKitWebView *web_view, WebKitNavigationAction 
     (void)data;
     page_t *p = page_by_web_view(web_view);
     WebKitURIRequest *req = webkit_navigation_action_get_request(action);
-    const char *to = req ? webkit_uri_request_get_uri(req) : NULL, *here = webkit_web_view_get_uri(web_view);
+    const char *to = req ? webkit_uri_request_get_uri(req) : NULL, *here = p ? p->origin : NULL;
     // A site does not open the user's files: the app would load them as if
     // the user had asked (WebKit stops it in the page's process, which is not
     // to be trusted with it).
@@ -302,6 +300,10 @@ static WebKitWebView *on_create(WebKitWebView *web_view, WebKitNavigationAction 
 }
 
 // The page's origin ("https://host[:port]"), as the app keeps its choices.
+// Only when a page is committed (page_t.origin has it from then on): while
+// another one is being loaded the view's address is already that one's, and a
+// site that sends its page to a slow address of another would ask, and be
+// allowed, in the other's name.
 static char *page_origin(WebKitWebView *web_view)
 {
     const char *uri = webkit_web_view_get_uri(web_view);
@@ -351,6 +353,7 @@ static gboolean on_permission(WebKitWebView *web_view, WebKitPermissionRequest *
         g_object_set_data(G_OBJECT(request), "peos-devices", GINT_TO_POINTER(devices));
         g_object_set_data(G_OBJECT(request), "peos-pid", GINT_TO_POINTER(peos_page_pid(web_view)));
         g_object_set_data(G_OBJECT(request), "peos-page", GUINT_TO_POINTER(p ? p->id : 0));   // the answer names only the request
+        g_object_set_data_full(G_OBJECT(request), "peos-origin", g_strdup(p ? p->origin : NULL), g_free);
     }
     if (!p || !kind) {
         webkit_permission_request_deny(request);
@@ -358,9 +361,7 @@ static gboolean on_permission(WebKitWebView *web_view, WebKitPermissionRequest *
     }
     int32_t n = g_next_ask++;
     g_hash_table_insert(g_asks, GINT_TO_POINTER(n), g_object_ref(request));
-    char *origin = page_origin(web_view);
-    send_msg(PEOS_WV_ASK, p->id, n, kind, both, 0, origin, -1);
-    g_free(origin);
+    send_msg(PEOS_WV_ASK, p->id, n, kind, both, 0, p->origin, -1);
     return TRUE;
 }
 
@@ -553,12 +554,10 @@ static gboolean on_notification(WebKitWebView *web_view, WebKitNotification *n, 
     page_t *p = page_by_web_view(web_view);
     if (!p)
         return TRUE;
-    char *origin = page_origin(web_view);
-    char *text = g_strdup_printf("%s\n%s\n%s", origin, webkit_notification_get_title(n) ? webkit_notification_get_title(n) : "",
+    char *text = g_strdup_printf("%s\n%s\n%s", p->origin ? p->origin : "", webkit_notification_get_title(n) ? webkit_notification_get_title(n) : "",
                                  webkit_notification_get_body(n) ? webkit_notification_get_body(n) : "");
     send_msg(PEOS_WV_NOTIFY, p->id, 0, 0, 0, 0, text, -1);
     g_free(text);
-    g_free(origin);
     return TRUE;
 }
 
@@ -627,13 +626,6 @@ static void on_resource_started(WebKitWebView *web_view, WebKitWebResource *res,
 
 static char *g_data;           // the folder of the pages' data
 
-// Whether path is folder or something in it.
-static gboolean inside(const char *path, const char *folder)
-{
-    size_t n = strlen(folder);
-    return !strncmp(path, folder, n) && (path[n] == '/' || !path[n]);
-}
-
 // The user opened uri in this page: the network process, which has no files
 // of the disk, may read it and what is beside it (the page's pictures, its
 // style), while the page is there. A folder: what is in it. A file at the
@@ -668,16 +660,16 @@ static void file_opened(page_t *p, const char *uri)
 
 int peos_webview_above_data(const char *path)
 {
-    return inside(g_data, path);
+    return wv_inside(g_data, path);
 }
 
 int peos_webview_file_allowed(const char *path, int pid)
 {
-    if (path[0] != '/' || strstr(path, "/../") || g_str_has_suffix(path, "/..") || inside(path, g_data))
+    if (!wv_plain(path) || wv_inside(path, g_data))
         return 0;
     for (int i = 0; i < PAGES; i++)
         for (int k = 0; g_pages[i].id && k < FILES && (!pid || peos_page_pid(g_pages[i].web_view) == pid); k++)
-            if (g_pages[i].files[k] && inside(path, g_pages[i].files[k]))
+            if (g_pages[i].files[k] && wv_inside(path, g_pages[i].files[k]))
                 return 1;
     return 0;
 }
@@ -1070,7 +1062,9 @@ static void handle(const peos_webview_msg_t *m, const char *text)
                 int devices = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(req), "peos-devices"));
                 int pid = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(req), "peos-pid"));
                 page_t *asked = page_by_id(GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(req), "peos-page")));
-                if (asked && devices && pid && pid == peos_page_pid(asked->web_view)) {
+                // (and still shows the site the user answered about)
+                const char *origin = g_object_get_data(G_OBJECT(req), "peos-origin");
+                if (asked && devices && pid && pid == peos_page_pid(asked->web_view) && !g_strcmp0(origin, asked->origin)) {
                     peos_broker_allow(pid, devices);
                     asked->allowed_pid = pid;
                 }
