@@ -234,16 +234,14 @@ static void send_state(page_t *p)
     send_msg(PEOS_WV_STATE, p->id, flags, progress, 0, 0, NULL, -1);
 }
 
-// What the page holds: the microphone, the camera, the screen.
-static void on_capture(GObject *object, GParamSpec *spec, gpointer data)
+// What the page holds: the microphone, the camera, the screen. What its
+// process says, and what it has open whatever it says (broker.c).
+static void tell_capture(page_t *p)
 {
-    (void)spec;
-    (void)data;
-    WebKitWebView *v = WEBKIT_WEB_VIEW(object);
-    page_t *p = page_by_web_view(v);
-    if (!p)
-        return;
-    int32_t held = 0;
+    WebKitWebView *v = p->web_view;
+    int open = p->allowed_pid && p->allowed_pid == peos_page_pid(v) ? peos_broker_holds(p->allowed_pid) : 0;
+    int32_t held = (open & PEOS_BROKER_MICROPHONE ? PEOS_WV_CAPTURE_MICROPHONE : 0) |
+                   (open & PEOS_BROKER_CAMERA ? PEOS_WV_CAPTURE_CAMERA : 0);
     if (webkit_web_view_get_microphone_capture_state(v) != WEBKIT_MEDIA_CAPTURE_STATE_NONE)
         held |= PEOS_WV_CAPTURE_MICROPHONE;
     if (webkit_web_view_get_camera_capture_state(v) != WEBKIT_MEDIA_CAPTURE_STATE_NONE)
@@ -254,6 +252,29 @@ static void on_capture(GObject *object, GParamSpec *spec, gpointer data)
         return;
     p->held = held;
     send_msg(PEOS_WV_CAPTURE, p->id, held, 0, 0, 0, NULL, -1);
+}
+
+static void on_capture(GObject *object, GParamSpec *spec, gpointer data)
+{
+    (void)spec;
+    (void)data;
+    page_t *p = page_by_web_view(WEBKIT_WEB_VIEW(object));
+    if (p)
+        tell_capture(p);
+}
+
+void peos_webview_devices(int pid)
+{
+    for (int i = 0; i < PAGES; i++)
+        if (g_pages[i].id && g_pages[i].web_view && g_pages[i].allowed_pid == pid)
+            tell_capture(&g_pages[i]);
+}
+
+// The page's microphone and camera, taken back.
+static void take_back(page_t *p, int what)
+{
+    if (p->allowed_pid)
+        peos_broker_take_back(p->allowed_pid, what);
 }
 
 static void on_notify(GObject *object, GParamSpec *spec, gpointer data)
@@ -325,9 +346,9 @@ static void on_load_changed(WebKitWebView *web_view, WebKitLoadEvent event, gpoi
         return;
     char *origin = page_origin(web_view);
     if (g_strcmp0(origin, p->origin)) {
-        if (p->allowed_pid)
-            peos_broker_forget(p->allowed_pid);
+        take_back(p, PEOS_BROKER_MICROPHONE | PEOS_BROKER_CAMERA);
         p->allowed_pid = 0;
+        tell_capture(p);
     }
     g_free(p->origin);
     p->origin = origin;
@@ -884,6 +905,7 @@ static void new_page(uint32_t id, uint32_t w, uint32_t h)
 
 static void close_page(page_t *p)
 {
+    take_back(p, PEOS_BROKER_MICROPHONE | PEOS_BROKER_CAMERA);
     if (p->view && g_display)
         wpe_display_peos_set_input_view(WPE_DISPLAY_PEOS(g_display), NULL);
     if (p->web_view) {
@@ -1082,6 +1104,10 @@ static void handle(const peos_webview_msg_t *m, const char *text)
             webkit_web_view_set_camera_capture_state(p->web_view, WEBKIT_MEDIA_CAPTURE_STATE_NONE);
         if (p && (m->v[0] & PEOS_WV_CAPTURE_MICROPHONE))
             webkit_web_view_set_microphone_capture_state(p->web_view, WEBKIT_MEDIA_CAPTURE_STATE_NONE);
+        // asked above to stop; and stopped, whatever its process does
+        if (p)
+            take_back(p, (m->v[0] & PEOS_WV_CAPTURE_CAMERA ? PEOS_BROKER_CAMERA : 0) |
+                         (m->v[0] & PEOS_WV_CAPTURE_MICROPHONE ? PEOS_BROKER_MICROPHONE : 0));
         break;
     case PEOS_WV_FORGET:
         forget(text);

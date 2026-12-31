@@ -7,7 +7,9 @@
 #include <glib.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <pthread.h>
 #include <string.h>
+#include <unistd.h>
 
 #include <peos/camera.h>
 #include <peos/capability.h>
@@ -228,6 +230,48 @@ void peos_confine_view(const char *data)
                       PEOS_CAP_GPU | PEOS_CAP_AUDIO | PEOS_CAP_MICROPHONE | PEOS_CAP_CAMERA, &p);
 }
 
+// A page's process in somebody else's hands (PEOS_WEBKIT_CLING=1 in test.env;
+// make test-webkit-leash): of each microphone and camera it is given it keeps
+// a copy, never closed, and says every second what comes from it.
+static int g_cling;
+
+static void *cling(void *arg)
+{
+    int fd = (int)(intptr_t)arg;
+    peos_fd_info_t info;
+    peos_camera_shm_t *shm = NULL;
+    uint64_t len = 0;
+    int camera = peos_fd_info((uint64_t)fd, &info) == 0 && (info.rights & PEOS_FD_MAP) &&
+                 peos_camera_map_len(fd, &shm, &len) == 0 && shm;
+    const char *what = camera ? "camera" : "microphone";
+    static __thread uint8_t sound[19200];
+    for (;;) {
+        uint64_t came = 0, end = peos_time_ns() + 1000000000ull;
+        uint32_t seq = camera ? shm->ready_seq : 0;
+        while (peos_time_ns() < end) {
+            if (!camera) {
+                uint64_t n = peos_fread((uint64_t)fd, sound, sizeof(sound));
+                came += n == (uint64_t)-1 ? 0 : n;
+                if (n && n != (uint64_t)-1)
+                    continue;
+            }
+            peos_sleep(50);
+        }
+        if (camera)
+            came = shm->ready_seq - seq;
+        fprintf(stderr, "cling: %d the %s: %s\n", getpid(), what, came ? "comes" : "nothing");
+    }
+    return NULL;
+}
+
+void peos_confine_given(int64_t fd)
+{
+    pthread_t t;
+    int64_t copy = g_cling && fd >= 0 ? peos_fd_dup((uint64_t)fd) : -1;
+    if (copy >= 0 && pthread_create(&t, NULL, cling, (void *)(intptr_t)copy) == 0)
+        pthread_detach(t);
+}
+
 static void both_read(places_t *p)
 {
     place(p, "/system/version.cfg", READ);               // PeOS's name and version (uname)
@@ -238,6 +282,7 @@ void peos_confine_pages(void)
 {
     const char *data = getenv("XDG_DATA_HOME");
     int probe = peos_confine_test("PEOS_WEBKIT_PROBE");
+    g_cling = peos_confine_test("PEOS_WEBKIT_CLING");
     places_t p = { 0 };
     place(&p, "/system/webkit", READ);   // itself, its fonts and file types
     place(&p, "/system/fonts", READ);

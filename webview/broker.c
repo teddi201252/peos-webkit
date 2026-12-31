@@ -139,13 +139,17 @@ int64_t peos_broker_audio_open(void)
 int64_t peos_broker_mic_open(uint32_t which)
 {
     uint32_t a[5] = { which, 0, 0, 0, 0 };
-    return g_broker < 0 ? peos_mic_open(which) : ask_wait(ASK_MIC, a, NULL, 0, NULL);
+    int64_t fd = g_broker < 0 ? peos_mic_open(which) : ask_wait(ASK_MIC, a, NULL, 0, NULL);
+    peos_confine_given(fd);
+    return fd;
 }
 
 int64_t peos_broker_camera_open(uint32_t id, uint32_t fourcc, uint32_t width, uint32_t height, uint32_t fps)
 {
     uint32_t a[5] = { id, fourcc, width, height, fps };
-    return g_broker < 0 ? peos_camera_open(id, fourcc, width, height, fps) : ask_wait(ASK_CAMERA, a, NULL, 0, NULL);
+    int64_t fd = g_broker < 0 ? peos_camera_open(id, fourcc, width, height, fps) : ask_wait(ASK_CAMERA, a, NULL, 0, NULL);
+    peos_confine_given(fd);
+    return fd;
 }
 
 int64_t peos_broker_file_open(const char *path)
@@ -437,8 +441,21 @@ typedef struct {
     int allowed;                // PEOS_BROKER_*
     int relays;                 // requests to netd still going
     struct relay *first;        // these
+    struct hold *holds;         // the microphones and cameras it has open
     media_all_t *media;         // the media files kept for it
 } child_t;
+
+// A microphone or a camera given to a process: it can keep a copy of the
+// descriptor whatever it says, so its stream is on a leash held here.
+typedef struct hold {
+    struct hold *next;
+    child_t *child;
+    int what;                   // PEOS_BROKER_*
+    int leash;                  // peos_capture_leash: closed, the stream ends
+    guint src;
+} hold_t;
+
+#define HOLDS_MAX 16            // open at once by one process
 
 static GPtrArray *g_children;   // child_t
 #define MEDIA_FILES 256         // of one process, at once
@@ -465,11 +482,74 @@ void peos_broker_allow(int pid, int what)
         c->allowed |= what;
 }
 
-void peos_broker_forget(int pid)
+// The leash let go: the stream ends, if it had not.
+static void hold_end(hold_t *h)
+{
+    hold_t **at = &h->child->holds;
+    while (*at != h)
+        at = &(*at)->next;
+    *at = h->next;
+    g_source_remove(h->src);
+    (void)close(h->leash);
+    g_free(h);
+}
+
+static gboolean on_hold_over(int fd, GIOCondition cond, gpointer data)
+{
+    (void)fd;
+    (void)cond;
+    hold_t *h = data;
+    int pid = h->child->pid;
+    hold_end(h);
+    peos_webview_devices(pid);
+    return G_SOURCE_CONTINUE;   // (removed above)
+}
+
+// 0: fd is not to be given (no leash, or too many open).
+static int hold_new(child_t *c, int what, int64_t fd)
+{
+    int n = 0;
+    for (hold_t *h = c->holds; h; h = h->next)
+        n++;
+    int64_t leash = n < HOLDS_MAX ? peos_capture_leash(fd) : -1;
+    if (leash < 0)
+        return 0;
+    keep(leash);
+    hold_t *h = g_new0(hold_t, 1);
+    h->child = c;
+    h->what = what;
+    h->leash = (int)leash;
+    h->next = c->holds;
+    c->holds = h;
+    h->src = g_unix_fd_add(h->leash, G_IO_IN, on_hold_over, h);
+    return 1;
+}
+
+void peos_broker_take_back(int pid, int what)
 {
     child_t *c = child_by_pid(pid);
-    if (c)
-        c->allowed = 0;
+    if (!c)
+        return;
+    c->allowed &= ~what;
+    int took = 0;
+    for (hold_t *h = c->holds, *next; h; h = next) {
+        next = h->next;
+        if (h->what & what) {
+            hold_end(h);
+            took++;
+        }
+    }
+    if (took)
+        peos_webview_devices(pid);
+}
+
+int peos_broker_holds(int pid)
+{
+    child_t *c = child_by_pid(pid);
+    int what = 0;
+    for (hold_t *h = c ? c->holds : NULL; h; h = h->next)
+        what |= h->what;
+    return what;
 }
 
 static void refused(const child_t *c, const char *what)
@@ -892,6 +972,11 @@ static void serve(child_t *c, const ask_t *q, const char *path, int64_t end)
     } else {
         refused(c, "something that is not its own");
     }
+    int device = q->op == ASK_MIC ? PEOS_BROKER_MICROPHONE : q->op == ASK_CAMERA ? PEOS_BROKER_CAMERA : 0;
+    if (fd >= 0 && device && !hold_new(c, device, fd)) {
+        (void)peos_fclose((uint64_t)fd);
+        fd = -1;
+    }
     if (fd >= 0) {
         keep(fd);
         ans.result = 0;
@@ -900,6 +985,8 @@ static void serve(child_t *c, const ask_t *q, const char *path, int64_t end)
     }
     answer(end, &ans, fd, rights);
     (void)close((int)end);
+    if (fd >= 0 && device)
+        peos_webview_devices(c->pid);
 }
 
 static gboolean on_child(int fd, GIOCondition cond, gpointer data)
@@ -919,6 +1006,8 @@ static gboolean on_child(int fd, GIOCondition cond, gpointer data)
             g_ptr_array_remove(g_children, c);
             while (c->first)
                 relay_end(c->first);
+            while (c->holds)
+                hold_end(c->holds);
             (void)close((int)c->media->gone[1]);
             media_unref(c->media);
             (void)close(fd);

@@ -27,6 +27,7 @@ int peos_broker_client(int role, const char *own);
 int64_t peos_broker_audio_open(void);         // as peos_audio_open
 int64_t peos_broker_mic_open(uint32_t which); // as peos_mic_open, once the user allowed the page
 int64_t peos_broker_camera_open(uint32_t id, uint32_t fourcc, uint32_t width, uint32_t height, uint32_t fps);
+void peos_confine_given(int64_t fd);          // (a test's: confine.c)
 int64_t peos_broker_file_open(const char *path);   // the network process: a file of a page the user opened
 
 // ---- broker.c, webview's side (its main loop)
@@ -35,7 +36,13 @@ int64_t peos_broker_file_open(const char *path);   // the network process: a fil
 #define PEOS_BROKER_CAMERA 2
 // The user allowed a page to use them: the process it runs in may open them.
 void peos_broker_allow(int pid, int what);
-void peos_broker_forget(int pid);             // the page there is another site's now
+// No more: what it has open of them ends now, whatever copies it made
+// (peos_capture_leash), and it opens no other until the user allows it again.
+void peos_broker_take_back(int pid, int what);
+// What it has open now: the kernel's word, not the process's.
+int peos_broker_holds(int pid);
+// webview.c: what a process has open changed
+void peos_webview_devices(int pid);
 // webview.c: whether the network process may read this path (a page of the
 // user's own files is open there); pid: only if that page is in this process
 int peos_webview_file_allowed(const char *path, int pid);
